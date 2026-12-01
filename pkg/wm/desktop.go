@@ -202,6 +202,7 @@ func (d *Desktop) SetPinned(id string, isPinned bool) bool {
 		return false
 	}
 	window.IsPinned = isPinned
+	d.rememberLocked(window)
 	return true
 }
 
@@ -213,11 +214,20 @@ type Desktop struct {
 	defaultSize Size
 	now         func() time.Time
 	windows     []Window
-	opened      int
-	workspaces  []string
-	current     string
-	focused     string
-	z           int
+	// records is the account's layout collection as this session carries it.
+	// A record outlives the window it describes: opening and closing a window
+	// neither adds nor removes one (DASH-C-27).
+	records []Record
+	// touched names the records this session changed since it last reconciled
+	// with the account's store, by application and instance key. A record the
+	// session never touched is another browser's: a later read replaces it
+	// rather than letting a stale copy write it back over a newer layout.
+	touched    map[string]bool
+	opened     int
+	workspaces []string
+	current    string
+	focused    string
+	z          int
 }
 
 // New builds a browser's window set. A size without positive width and height
@@ -366,7 +376,8 @@ func (d *Desktop) Restore(id string) bool {
 	if window == nil {
 		return false
 	}
-	switch window.State {
+	previous := window.State
+	switch previous {
 	case StateMinimized, StateMaximized, StateFullscreen, StateSnapped:
 	default:
 		return false
@@ -374,6 +385,11 @@ func (d *Desktop) Restore(id string) bool {
 	window.State = StateNormal
 	window.Bounds = window.Restore
 	d.focusLocked(id)
+	// Restoring a minimized window does not turn session state into a layout
+	// record; every other restore changes a record the window already has.
+	if previous != StateMinimized {
+		d.rememberLocked(window)
+	}
 	return true
 }
 
@@ -386,6 +402,7 @@ func (d *Desktop) Maximize(id string) bool {
 	window.Restore = window.Bounds
 	window.State = StateMaximized
 	d.focusLocked(id)
+	d.rememberLocked(window)
 	return true
 }
 
@@ -405,6 +422,7 @@ func (d *Desktop) Fullscreen(id string) bool {
 	}
 	window.State = StateFullscreen
 	d.focusLocked(id)
+	d.rememberLocked(window)
 	return true
 }
 
@@ -433,6 +451,7 @@ func (d *Desktop) Snap(id, edge string, viewport Bounds) bool {
 	}
 	window.State = StateSnapped
 	d.focusLocked(id)
+	d.rememberLocked(window)
 	return true
 }
 
@@ -447,6 +466,7 @@ func (d *Desktop) SetBounds(id string, bounds Bounds) bool {
 	}
 	window.Bounds = bounds
 	window.Restore = bounds
+	d.rememberLocked(window)
 	return true
 }
 
@@ -462,6 +482,7 @@ func (d *Desktop) SetWorkspace(id, workspace string) bool {
 	if window.IsFocused {
 		d.current = window.Workspace
 	}
+	d.rememberLocked(window)
 	return true
 }
 
@@ -652,34 +673,139 @@ func (d *Desktop) Address() string {
 	return ""
 }
 
-// Records renders the session's layout records: every live window with the
-// rectangle it returns to, its state, its workspace and its display. A layout
-// store persists these and nothing else; minimization stays session-only
-// (DASH-C-27, DASH-C-74).
+// Records returns the account's layout records as this session carries them.
+// The records are the layout collection itself, not a projection of the open
+// windows: a record outlives the window it describes, and opening or closing a
+// window neither adds nor removes one (DASH-C-27, DASH-C-74). A layout store
+// persists these and nothing else.
 func (d *Desktop) Records() []Record {
-	records := make([]Record, 0, len(d.windows))
-	for _, window := range d.windows {
-		if !isLive(window.State) {
+	records := make([]Record, len(d.records))
+	copy(records, d.records)
+	return records
+}
+
+// SyncRecords reconciles the session's layout collection with the account's
+// stored one (DASH-C-27). A record this session changed wins, so another
+// browser's earlier store cannot undo a local layout change; every stored
+// record this session never touched replaces the session's copy, so a newer
+// layout is adopted instead of being overwritten by a stale one. A record the
+// session alone holds and never changed is dropped: it is not part of the
+// account's layout.
+func (d *Desktop) SyncRecords(stored []Record) {
+	records := make([]Record, 0, len(stored)+len(d.records))
+	merged := make(map[string]bool, len(stored)+len(d.records))
+	for _, record := range stored {
+		key := recordKey(record.Application, record.Instance)
+		merged[key] = true
+		if index := d.recordIndex(record.Application, record.Instance); index >= 0 && d.touched[key] {
+			// This session changed the record, so its copy wins over the
+			// account's older store; a later local change is not undone by a
+			// read.
+			records = append(records, d.records[index])
+		} else {
+			// A record this session never changed is another browser's: the
+			// store is newer than the session's copy, so adopt it.
+			records = append(records, record)
+		}
+	}
+	for _, record := range d.records {
+		key := recordKey(record.Application, record.Instance)
+		if merged[key] {
 			continue
 		}
-		state := window.State
-		if state == StateMinimized || state == StateOpening {
-			state = StateNormal
+		merged[key] = true
+		if d.touched[key] {
+			records = append(records, record)
 		}
-		records = append(records, Record{
-			Application: window.Application,
-			Instance:    window.Instance,
-			X:           window.Restore.X,
-			Y:           window.Restore.Y,
-			Width:       window.Restore.Width,
-			Height:      window.Restore.Height,
-			State:       state,
-			Workspace:   window.Workspace,
-			Display:     window.Display,
-			Pinned:      window.IsPinned,
-		})
 	}
-	return records
+	d.records = records
+}
+
+// RevertAdditions drops the records this session added and the account's store
+// does not hold, keeping the records it holds and the edits it made to them
+// (DASH-C-27). A refused write turned the additions down, so they must not
+// linger and keep every later write of the same session above the limit.
+func (d *Desktop) RevertAdditions(stored []Record) {
+	held := make(map[string]bool, len(stored))
+	for _, record := range stored {
+		held[recordKey(record.Application, record.Instance)] = true
+	}
+	kept := make([]Record, 0, len(d.records))
+	touched := make(map[string]bool, len(d.touched))
+	for _, record := range d.records {
+		key := recordKey(record.Application, record.Instance)
+		if !held[key] {
+			// An addition the store does not hold: the refused write left it
+			// out, so the session must too.
+			continue
+		}
+		kept = append(kept, record)
+		if d.touched[key] {
+			touched[key] = true
+		}
+	}
+	d.records = kept
+	d.touched = touched
+}
+
+// AcceptPersistedRecords records that the account's store now holds the
+// session's layout, so the next read adopts the stored copy again instead of
+// treating the session's changes as pending.
+func (d *Desktop) AcceptPersistedRecords() {
+	d.touched = nil
+}
+
+// rememberLocked stores one window's layout fields in the session's record
+// collection. Minimization and an opening window are session state, so they
+// never enter a record; a state outside the layout domain leaves the record a
+// window already has alone (DASH-C-27, DASH-C-74).
+func (d *Desktop) rememberLocked(window *Window) {
+	state := window.State
+	if state == StateMinimized || state == StateOpening {
+		state = StateNormal
+	}
+	switch state {
+	case StateNormal, StateMaximized, StateFullscreen, StateSnapped:
+	default:
+		return
+	}
+	record := Record{
+		Application: window.Application,
+		Instance:    window.Instance,
+		X:           window.Restore.X,
+		Y:           window.Restore.Y,
+		Width:       window.Restore.Width,
+		Height:      window.Restore.Height,
+		State:       state,
+		Workspace:   window.Workspace,
+		Display:     window.Display,
+		Pinned:      window.IsPinned,
+	}
+	if d.touched == nil {
+		d.touched = make(map[string]bool)
+	}
+	d.touched[recordKey(record.Application, record.Instance)] = true
+	if index := d.recordIndex(window.Application, window.Instance); index >= 0 {
+		d.records[index] = record
+		return
+	}
+	d.records = append(d.records, record)
+}
+
+// recordIndex finds one record by its application and instance key.
+func (d *Desktop) recordIndex(application string, instance int) int {
+	for index := range d.records {
+		if d.records[index].Application == application && d.records[index].Instance == instance {
+			return index
+		}
+	}
+	return -1
+}
+
+// recordKey renders one record's identity: the application and instance key
+// DASH-C-27 fixes.
+func recordKey(application string, instance int) string {
+	return fmt.Sprintf("%s#%d", application, instance)
 }
 
 // WindowLayout renders the session's layout at the current version: the records

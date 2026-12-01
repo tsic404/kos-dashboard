@@ -1,6 +1,7 @@
 package bff
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -101,7 +102,7 @@ func (s *Server) preferencesFor(w http.ResponseWriter, r *http.Request, domain s
 		writeFailure(w, http.StatusUnauthorized, "unauthenticated", "会话无效或已过期，请重新登录", "authorize")
 		return "", nil, false
 	}
-	payload, refused := s.readUpstream(r, token, "/api/v1/preferences/"+domain)
+	values, refused := s.readPreferences(r.Context(), token, domain)
 	if refused != nil {
 		if len(refused.Body) > 0 {
 			// The control plane's own envelope travels unchanged (KOSD-C-12).
@@ -113,14 +114,36 @@ func (s *Server) preferencesFor(w http.ResponseWriter, r *http.Request, domain s
 		writeFailure(w, http.StatusBadGateway, "internal", "偏好读取失败", "read")
 		return "", nil, false
 	}
+	return token, values, true
+}
+
+// readPreferences reads one preference domain as one session without answering
+// a caller: a refused read travels back as the upstream failure, so a caller
+// that already holds the refusal envelope can write it itself.
+func (s *Server) readPreferences(ctx context.Context, token, domain string) (map[string]string, *upstreamFailure) {
+	request, err := s.upstreamRequest(ctx, http.MethodGet, "/api/v1/preferences/"+domain, "", nil, token)
+	if err != nil {
+		return nil, &upstreamFailure{Status: http.StatusBadGateway}
+	}
+	response, err := s.client.Do(request)
+	if err != nil {
+		return nil, &upstreamFailure{Status: http.StatusBadGateway}
+	}
+	defer response.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes))
+	if err != nil {
+		return nil, &upstreamFailure{Status: http.StatusBadGateway}
+	}
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		return nil, &upstreamFailure{Status: response.StatusCode, Body: payload}
+	}
 	var read struct {
 		Items map[string]string `json:"items"`
 	}
 	if err := json.Unmarshal(payload, &read); err != nil {
-		writeFailure(w, http.StatusBadGateway, "internal", "偏好响应无法解码："+err.Error(), "read")
-		return "", nil, false
+		return nil, &upstreamFailure{Status: http.StatusBadGateway}
 	}
-	return token, read.Items, true
+	return read.Items, nil
 }
 
 // readUpstream performs one authenticated control-plane read.

@@ -201,14 +201,24 @@ func TestTC161SessionStateStaysOutOfPreferences(t *testing.T) {
 	if err := json.Unmarshal(payload, &chosen); err != nil {
 		t.Fatalf("decode the session layout: %v", err)
 	}
-	if len(chosen.Records) != 2 {
-		t.Fatalf("layout records = %v, want the two open windows", chosen.Records)
+	if len(chosen.Records) != 3 {
+		t.Fatalf("layout records = %v, want the three chosen layouts, including the closed window", chosen.Records)
 	}
+	closedKept := false
 	for _, record := range chosen.Records {
 		state, _ := record["state"].(string)
 		if state == "minimized" {
 			t.Fatalf("layout record = %v, want minimization kept in the session", record)
 		}
+		if instance, _ := record["instance"].(float64); instance == 2 {
+			closedKept = true
+			if width, _ := record["width"].(float64); width != 720 {
+				t.Fatalf("closed window's record = %v, want the chosen rectangle", record)
+			}
+		}
+	}
+	if !closedKept {
+		t.Fatalf("layout records = %v, want the closed window's record kept", chosen.Records)
 	}
 	encoded := string(payload)
 	if status := desktop.CallJSON(http.MethodPut, layoutPath(), map[string]any{"value": encoded}).Status; status != http.StatusNoContent {

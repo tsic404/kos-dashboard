@@ -199,7 +199,7 @@ test("窗口交互后偏好值只有布局记录，没有打开集合、z-order�
     "POST /api/v1/desktop/workspaces": (call) =>
       reply(200, { ...answer(), currentWorkspace: JSON.parse(call.body).workspace }),
     "DELETE /api/v1/desktop/windows/window-1": () =>
-      reply(200, sessionOf([], { schemaVersion: 2, records: [] })),
+      reply(200, sessionOf([], projection())),
     [LAYOUT_WRITE_ROUTE]: () => reply(204),
   });
   const { app, calls } = startShell(routes);
@@ -229,8 +229,8 @@ test("窗口交互后偏好值只有布局记录，没有打开集合、z-order�
   assert.equal(layoutWrites(calls).length, 3, "切换工作区改变了偏好值");
 
   await app.handleClick(click({ "data-command": "window-close", "data-window": "window-1" }));
-  assert.equal(layoutWrites(calls).length, 4, "关闭窗口没有更新布局");
-  assert.deepEqual(layoutWrites(calls).at(-1).records, [], "关闭后偏好里还留着窗口记录");
+  assert.equal(layoutWrites(calls).length, 3, "关闭窗口改变了偏好值");
+  assert.deepEqual(layoutWrites(calls).at(-1).records, [recordOf()], "关闭后布局记录被删除了");
 
   for (const value of layoutWrites(calls)) assertLayoutOnly(value);
 });

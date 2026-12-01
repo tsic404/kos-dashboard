@@ -318,6 +318,83 @@ func TestTC149LimitsMigrationAndVersions(t *testing.T) {
 	}
 }
 
+// TestTC149RefusedAdditionDoesNotBlockLaterWrites checks the session side of
+// the limit: an account at 50 records refuses a 51st addition, keeps its stored
+// value, and the same session can still save a legal change to a record the
+// account already holds (DASH-C-27).
+func TestTC149RefusedAdditionDoesNotBlockLaterWrites(t *testing.T) {
+	shell, owner, desktop := startControlPlane(t)
+
+	// The account already holds the maximum number of records.
+	stored50 := layoutRecords(t, wm.MaxWindowLayoutRecords)
+	if answer := write(t, desktop, stored50); answer.Status != http.StatusNoContent {
+		t.Fatalf("store %d records = %d %v", wm.MaxWindowLayoutRecords, answer.Status, answer.Body)
+	}
+
+	// A window of a new instance is chosen, so the session's collection grows to
+	// a 51st record; the control plane refuses the whole value.
+	answer := desktop.CallJSON(http.MethodPost, "/api/v1/desktop/windows", map[string]any{"app": "media"})
+	if answer.Status != http.StatusAccepted {
+		t.Fatalf("open a window = %d %v", answer.Status, answer.Body)
+	}
+	window := front.Window(t, answer)
+	chosen := desktop.CallJSON(http.MethodPut, "/api/v1/desktop/windows/"+window["id"].(string)+"/bounds",
+		map[string]any{"x": 40, "y": 24, "width": 800, "height": 600})
+	if chosen.Status != http.StatusOK {
+		t.Fatalf("choose the new window's bounds = %d %v", chosen.Status, chosen.Body)
+	}
+	projection := sessionRecords(t, chosen)
+	if len(projection) != wm.MaxWindowLayoutRecords+1 {
+		t.Fatalf("session layout = %d records, want the refused 51st addition", len(projection))
+	}
+	value, err := wm.WindowLayout{Records: projection}.Encode()
+	if err != nil {
+		t.Fatalf("encode the session layout: %v", err)
+	}
+	refused := write(t, desktop, value)
+	if refused.Status != http.StatusBadRequest {
+		t.Fatalf("write %d records = %d %v, want %d",
+			len(projection), refused.Status, refused.Body, http.StatusBadRequest)
+	}
+	if reason := failureMessage(refused); !strings.Contains(reason, "50") {
+		t.Fatalf("record limit refusal = %q, want the limit named", reason)
+	}
+	if got := stored(t, shell, owner); got != stored50 {
+		t.Fatalf("stored value after the refused addition = %q, want the original", got)
+	}
+
+	// The refused addition did not become saveable: the session now reports the
+	// account's 50 records again, so this write is refused too rather than
+	// silently dropping a record.
+	session := desktop.Call(http.MethodGet, "/api/v1/desktop/windows", nil)
+	if session.Status != http.StatusOK {
+		t.Fatalf("read the session = %d %v", session.Status, session.Body)
+	}
+	if records := sessionRecords(t, session); len(records) != wm.MaxWindowLayoutRecords {
+		t.Fatalf("session layout after the refusal = %d records, want the account's %d",
+			len(records), wm.MaxWindowLayoutRecords)
+	}
+	if got := stored(t, shell, owner); got != stored50 {
+		t.Fatalf("stored value after the read = %q, want the original", got)
+	}
+
+	// A legal change to a record the account already holds saves: the session is
+	// inside the limit again and the edit is pending.
+	edited := sessionRecords(t, session)
+	edited[0].Width = 640
+	edited[0].Height = 480
+	encoded, err := wm.WindowLayout{Records: edited}.Encode()
+	if err != nil {
+		t.Fatalf("encode the edited layout: %v", err)
+	}
+	if saved := write(t, desktop, encoded); saved.Status != http.StatusNoContent {
+		t.Fatalf("save a legal edit = %d %v, want %d", saved.Status, saved.Body, http.StatusNoContent)
+	}
+	if got := stored(t, shell, owner); got != encoded {
+		t.Fatalf("stored value after the legal edit = %q, want the edit", got)
+	}
+}
+
 // failureMessage reads one refusal's message.
 func failureMessage(answer front.Answer) string {
 	failure, _ := answer.Decoded["error"].(map[string]any)
@@ -358,6 +435,25 @@ func recordsOf(t *testing.T, answer front.Answer) []wm.Record {
 	var records []wm.Record
 	if err := json.Unmarshal(raw, &records); err != nil {
 		t.Fatalf("decode records: %v (%s)", err, fmt.Sprint(answer.Decoded["records"]))
+	}
+	return records
+}
+
+// sessionRecords decodes the layout projection a session answer carries under
+// "layout".
+func sessionRecords(t *testing.T, answer front.Answer) []wm.Record {
+	t.Helper()
+	layout, _ := answer.Decoded["layout"].(map[string]any)
+	if layout == nil {
+		t.Fatalf("session answer carries no layout: %v", answer.Decoded)
+	}
+	raw, err := json.Marshal(layout["records"])
+	if err != nil {
+		t.Fatalf("encode the session records: %v", err)
+	}
+	var records []wm.Record
+	if err := json.Unmarshal(raw, &records); err != nil {
+		t.Fatalf("decode the session records: %v", err)
 	}
 	return records
 }
