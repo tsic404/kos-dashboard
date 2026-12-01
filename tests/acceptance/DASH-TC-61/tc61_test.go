@@ -7,6 +7,7 @@ package dashtc61
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 
 	"github.com/tsic404/kos-dashboard/pkg/dock"
+	"github.com/tsic404/kos-dashboard/pkg/wm"
 	"github.com/tsic404/kos-dashboard/tests/acceptance/front"
 )
 
@@ -99,6 +101,19 @@ func TestTC61ClosingWindowsChangesNothing(t *testing.T) {
 		t.Fatalf("session after two opens = %d %v, want two windows", listed.Status, listed.Body)
 	}
 
+	// Choosing one window's bounds makes it a layout record; minimizing the
+	// other is session state and must not add a record (DASH-C-27).
+	moved := desktop.CallJSON(http.MethodPut, windowPath(first["id"].(string))+"/bounds",
+		map[string]any{"x": 40, "y": 24, "width": 900, "height": 640})
+	if moved.Status != http.StatusOK {
+		t.Fatalf("move the first window = %d %v", moved.Status, moved.Body)
+	}
+	minimized := desktop.CallJSON(http.MethodPut, windowPath(second["id"].(string))+"/state",
+		map[string]any{"state": "minimized"})
+	if minimized.Status != http.StatusOK {
+		t.Fatalf("minimize the second window = %d %v", minimized.Status, minimized.Body)
+	}
+
 	// Every close leaves the application and its downstream objects alone.
 	before := clusterState(t, cluster)
 	closed := desktop.Call(http.MethodDelete, windowPath(first["id"].(string)), nil)
@@ -126,6 +141,25 @@ func TestTC61ClosingWindowsChangesNothing(t *testing.T) {
 		t.Fatalf("cluster after reopening a window = %q, want %q", current, before)
 	}
 
+	// The layout projection keeps the chosen record across the closes and the
+	// reopen: neither the open set nor minimization enters it (DASH-C-27,
+	// KOSD-F-19).
+	session := desktop.Call(http.MethodGet, "/api/v1/desktop/windows", nil)
+	if session.Status != http.StatusOK {
+		t.Fatalf("read the session = %d %v", session.Status, session.Body)
+	}
+	layout := layoutOf(t, session)
+	if len(layout.Records) != 1 {
+		t.Fatalf("layout records after closing every window = %+v, want the chosen record kept", layout.Records)
+	}
+	record := layout.Records[0]
+	if record.Instance != 1 || record.X != 40 || record.Y != 24 || record.Width != 900 || record.Height != 640 {
+		t.Fatalf("layout record = %+v, want the chosen rectangle kept", record)
+	}
+	if record.State != wm.StateNormal {
+		t.Fatalf("layout record state = %q, want minimization kept in the session", record.State)
+	}
+
 	// The negative criterion: window interaction leaves the preference domain
 	// without an open set, z-order, focus or minimization (KOSD-F-19).
 	status, stored := shell.Call(t, http.MethodGet, "/api/v1/preferences/"+preferenceDomain, nil, owner)
@@ -141,6 +175,24 @@ func TestTC61ClosingWindowsChangesNothing(t *testing.T) {
 // windowPath addresses one desktop window.
 func windowPath(window string) string {
 	return "/api/v1/desktop/windows/" + window
+}
+
+// layoutOf reads the session's layout projection.
+func layoutOf(t *testing.T, answer front.Answer) wm.WindowLayout {
+	t.Helper()
+	raw, found := answer.Decoded["layout"]
+	if !found {
+		t.Fatalf("session answer carries no layout: %v", answer.Decoded)
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatalf("encode the session layout: %v", err)
+	}
+	var layout wm.WindowLayout
+	if err := json.Unmarshal(encoded, &layout); err != nil {
+		t.Fatalf("decode the session layout: %v", err)
+	}
+	return layout
 }
 
 // clusterState renders the application's phase and version and every workload

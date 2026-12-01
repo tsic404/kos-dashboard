@@ -347,13 +347,16 @@ func TestRecordsNeverCarrySessionOnlyState(t *testing.T) {
 	desktop, _ := newDesktop(DefaultSize)
 	window, _ := desktop.OpenWindow("files", OpenOptions{Mode: ModeMulti, Width: 800, Height: 600, Display: "hdmi-1", Workspace: "work"})
 	desktop.Settle(window.ID)
+	if !desktop.SetBounds(window.ID, Bounds{X: 40, Y: 24, Width: 800, Height: 600}) {
+		t.Fatal("choose the window's bounds")
+	}
 	_ = desktop.SetUnsaved(window.ID, true)
 	_ = desktop.Minimize(window.ID)
 	_ = desktop.Focus(window.ID)
 
 	records := desktop.Records()
 	if len(records) != 1 {
-		t.Fatalf("records = %+v, want the one live window", records)
+		t.Fatalf("records = %+v, want the one chosen layout", records)
 	}
 	record := records[0]
 	if record.State != StateNormal {
@@ -362,13 +365,166 @@ func TestRecordsNeverCarrySessionOnlyState(t *testing.T) {
 	if record.Workspace != "work" || record.Display != "hdmi-1" {
 		t.Fatalf("record = %+v, want the window's workspace and display", record)
 	}
-	if record.X != window.Bounds.X || record.Width != 800 || record.Instance != window.Instance {
+	if record.X != 40 || record.Y != 24 || record.Width != 800 || record.Instance != window.Instance {
 		t.Fatalf("record = %+v, want the window's normal rectangle and instance key", record)
 	}
 	for _, record := range records {
 		if record.State == StateMinimized {
 			t.Fatal("a record carries the minimized state")
 		}
+	}
+}
+
+// TestLayoutRecordsOutliveTheirWindows checks that the layout collection is
+// independent of the open set: opening a window adds no record, and closing one
+// removes none (DASH-C-27, DASH-C-74).
+func TestLayoutRecordsOutliveTheirWindows(t *testing.T) {
+	desktop, _ := newDesktop(Size{Width: 800, Height: 600})
+	window := desktop.Open("media")
+	if records := desktop.Records(); len(records) != 0 {
+		t.Fatalf("opening a window added a layout record: %+v", records)
+	}
+	if !desktop.SetBounds(window.ID, Bounds{X: 40, Y: 24, Width: 900, Height: 640}) {
+		t.Fatal("choose the window's bounds")
+	}
+	if !desktop.Minimize(window.ID) {
+		t.Fatal("minimize the window")
+	}
+	records := desktop.Records()
+	if len(records) != 1 {
+		t.Fatalf("records = %+v, want the one chosen layout", records)
+	}
+	if records[0].State != StateNormal || records[0].X != 40 || records[0].Width != 900 {
+		t.Fatalf("record = %+v, want the normal rectangle and no minimization", records[0])
+	}
+	if !desktop.Close(window.ID) {
+		t.Fatal("close the window")
+	}
+	want := Record{
+		Application: "media", Instance: 1, X: 40, Y: 24, Width: 900, Height: 640,
+		State: StateNormal, Workspace: WorkspaceDefault,
+	}
+	records = desktop.Records()
+	if len(records) != 1 || records[0] != want {
+		t.Fatalf("records after close = %+v, want the closed window's layout kept", records)
+	}
+
+	// A second window that never has a chosen layout neither adds nor removes
+	// a record when it opens and closes.
+	other := desktop.Open("notes")
+	if records := desktop.Records(); len(records) != 1 {
+		t.Fatalf("opening another window changed the layout collection: %+v", records)
+	}
+	desktop.Close(other.ID)
+	if records := desktop.Records(); len(records) != 1 {
+		t.Fatalf("closing another window changed the layout collection: %+v", records)
+	}
+}
+
+// TestSyncRecordsAdoptsTheStore checks that a session starts from the account's
+// stored records and that a later reconcile adopts a newer stored copy of a
+// record the session never changed (DASH-C-27).
+func TestSyncRecordsAdoptsTheStore(t *testing.T) {
+	desktop, _ := newDesktop(DefaultSize)
+	desktop.SyncRecords([]Record{layoutRecord("media", 1, 40, 24, 800, 600)})
+	records := desktop.Records()
+	if len(records) != 1 || records[0].X != 40 {
+		t.Fatalf("records after the first reconcile = %+v, want the account's stored layout", records)
+	}
+
+	// Another browser moved the record. This session never changed it, so the
+	// store's newer copy wins.
+	desktop.SyncRecords([]Record{layoutRecord("media", 1, 120, 80, 700, 500)})
+	if records := desktop.Records(); len(records) != 1 || records[0].X != 120 {
+		t.Fatalf("records after a newer store = %+v, want the store's newer copy", records)
+	}
+
+	// Opening and closing a window with the adopted key leaves the record
+	// alone: only a chosen layout changes it.
+	window := desktop.Open("media")
+	if records := desktop.Records(); len(records) != 1 || records[0].X != 120 {
+		t.Fatalf("opening replaced the adopted record: %+v", records)
+	}
+	if records := desktop.Records(); records[0].Instance != 1 {
+		t.Fatalf("adopted record = %+v, want the store's instance key kept", records[0])
+	}
+	desktop.Close(window.ID)
+	if records := desktop.Records(); len(records) != 1 || records[0].X != 120 {
+		t.Fatalf("closing removed the adopted record: %+v", records)
+	}
+}
+
+// TestSyncRecordsKeepsTheSessionChangeOverAStaleStore checks the lost-update
+// case: browser B never touched a record, so a stale read cannot replace the
+// record B just changed, and records B never saw are dropped rather than
+// written back over the account's layout (DASH-C-27).
+func TestSyncRecordsKeepsTheSessionChangeOverAStaleStore(t *testing.T) {
+	desktop, _ := newDesktop(DefaultSize)
+	desktop.SyncRecords(nil)
+	window := desktop.Open("media")
+	if !desktop.SetBounds(window.ID, Bounds{X: 40, Y: 24, Width: 900, Height: 640}) {
+		t.Fatal("choose the window's bounds")
+	}
+	// A read that still answers the pre-change layout must not undo the local
+	// change.
+	desktop.SyncRecords(nil)
+	if records := desktop.Records(); len(records) != 1 || records[0].X != 40 {
+		t.Fatalf("records after a stale read = %+v, want the local change kept", records)
+	}
+
+	// A record this session added and the store does not hold yet is a pending
+	// write, so a read keeps it; the store adopting it later settles it.
+	desktop.AcceptPersistedRecords()
+	other := desktop.Open("notes")
+	if !desktop.SetBounds(other.ID, Bounds{X: 0, Y: 0, Width: 100, Height: 100}) {
+		t.Fatal("choose the second window's bounds")
+	}
+	desktop.SyncRecords([]Record{
+		layoutRecord("media", 1, 40, 24, 900, 640),
+		layoutRecord("notes", 1, 0, 0, 100, 100),
+	})
+	if records := desktop.Records(); len(records) != 2 {
+		t.Fatalf("records after the store adopted them = %+v, want both", records)
+	}
+}
+
+// TestRevertAdditionsKeepsTheWritableEdit checks the over-limit case: a refused
+// addition is dropped from the session, while an edit to a record the account
+// already holds stays so the same session can save it on the next write
+// (DASH-C-27).
+func TestRevertAdditionsKeepsTheWritableEdit(t *testing.T) {
+	desktop, _ := newDesktop(DefaultSize)
+	stored := make([]Record, MaxWindowLayoutRecords)
+	for index := range stored {
+		stored[index] = layoutRecord("app", index+1, 0, 0, 100, 100)
+	}
+	desktop.SyncRecords(stored)
+	// The account holds 50 records; a new instance's chosen layout is the 51st.
+	added := desktop.Open("media")
+	if !desktop.SetBounds(added.ID, Bounds{X: 10, Y: 10, Width: 200, Height: 200}) {
+		t.Fatal("choose the new window's bounds")
+	}
+	// An edit to one of the account's records is pending alongside the addition.
+	held := desktop.Open("app")
+	if !desktop.SetBounds(held.ID, Bounds{X: 5, Y: 5, Width: 640, Height: 480}) {
+		t.Fatal("change an existing record")
+	}
+	if records := desktop.Records(); len(records) != MaxWindowLayoutRecords+1 {
+		t.Fatalf("records = %d, want the refused 51st addition", len(records))
+	}
+
+	// The control plane refused the value; the session drops the addition and
+	// keeps the edit.
+	desktop.RevertAdditions(stored)
+	if records := desktop.Records(); len(records) != MaxWindowLayoutRecords {
+		t.Fatalf("records after the refusal = %d, want the account's 50", len(records))
+	}
+	if index := desktop.recordIndex("media", added.Instance); index >= 0 {
+		t.Fatalf("the refused addition survived: %+v", desktop.Records()[index])
+	}
+	records := desktop.Records()
+	if record := records[desktop.recordIndex("app", held.Instance)]; record.Width != 640 {
+		t.Fatalf("edited record = %+v, want the legal change kept", record)
 	}
 }
 

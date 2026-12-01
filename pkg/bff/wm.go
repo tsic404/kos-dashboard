@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tsic404/kos-dashboard/pkg/apphost"
+	"github.com/tsic404/kos-dashboard/pkg/dock"
 	"github.com/tsic404/kos-dashboard/pkg/wm"
 )
 
@@ -115,6 +116,16 @@ func (s *windowSessions) drop(conversation string) {
 	delete(s.sessions, conversation)
 }
 
+// peek resolves one existing browser session without building one, so a
+// preference write settles a session that is already open and leaves a browser
+// that never opened a window alone.
+func (s *windowSessions) peek(conversation string) (*windowSession, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, found := s.sessions[conversation]
+	return session, found
+}
+
 // openDesktopWindow registers one window in the caller's session and answers
 // the application instance that mounts it. A single-mode application answers
 // its live window instead of opening a second one; a deep link answers its own
@@ -154,6 +165,7 @@ func (s *Server) openDesktopWindow(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	session := s.windows.get(s.conversationOf(r))
+	s.reconcileLayout(session, r)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	session.desktop.Expire(s.now(), wm.DefaultHeartbeatTimeout)
@@ -222,6 +234,7 @@ func (s *Server) listDesktopWindows(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session := s.windows.get(s.conversationOf(r))
+	s.reconcileLayout(session, r)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	syncInstalled(session.desktop, registry)
@@ -525,6 +538,7 @@ func (s *Server) closeDesktopWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session := s.windows.get(s.conversationOf(r))
+	s.reconcileLayout(session, r)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	window := r.PathValue("window")
@@ -550,6 +564,7 @@ func (s *Server) listDesktopWorkspaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session := s.windows.get(s.conversationOf(r))
+	s.reconcileLayout(session, r)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	writeJSON(w, http.StatusOK, s.sessionAnswer(session, ""))
@@ -573,6 +588,7 @@ func (s *Server) switchDesktopWorkspace(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	session := s.windows.get(s.conversationOf(r))
+	s.reconcileLayout(session, r)
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if !session.desktop.SwitchWorkspace(request.Workspace) {
@@ -587,7 +603,37 @@ func (s *Server) sessionWindow(w http.ResponseWriter, r *http.Request) (*windowS
 	if _, _, ok := s.appsAndAccount(w, r); !ok {
 		return nil, "", false
 	}
-	return s.windows.get(s.conversationOf(r)), r.PathValue("window"), true
+	session := s.windows.get(s.conversationOf(r))
+	s.reconcileLayout(session, r)
+	return session, r.PathValue("window"), true
+}
+
+// reconcileLayout adopts the account's stored layout into one session before a
+// window operation builds its answer (DASH-C-27). The store is read as the
+// caller's session; a record this session changed keeps the session's copy, so
+// a local change is never undone by another browser's earlier save, while a
+// record this session never changed takes the store's newer value. A failed or
+// unreadable read leaves the session's collection alone.
+func (s *Server) reconcileLayout(session *windowSession, r *http.Request) {
+	token, ok := s.sessionToken(r)
+	if !ok {
+		return
+	}
+	// The read happens outside the session lock: a concurrent window operation
+	// merges against its own touched set afterwards, so neither waits on the
+	// other's I/O.
+	values, refused := s.readPreferences(r.Context(), token, preferenceDomain)
+	if refused != nil {
+		// A refused or unreadable store leaves the session's collection alone.
+		return
+	}
+	read := wm.ReadWindowLayout(values[dock.PreferenceWindowLayout])
+	if !read.IsSupported {
+		return
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.desktop.SyncRecords(read.Layout.Records)
 }
 
 // sessionAnswer renders one browser session's window state. changed names the

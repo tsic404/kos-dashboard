@@ -57,6 +57,16 @@ func (s *Server) desktopLayout(w http.ResponseWriter, r *http.Request) {
 	}
 	stored, isStored := values[dock.PreferenceWindowLayout]
 	read := wm.ReadWindowLayout(stored)
+	if read.IsSupported {
+		// The account's stored records reconcile the session's layout: a record
+		// the session changed wins, every other record is the store's. So a
+		// read that follows another browser's save adopts that save and a stale
+		// session no longer overwrites it (DASH-C-27).
+		session := s.windows.get(s.conversationOf(r))
+		session.mu.Lock()
+		session.desktop.SyncRecords(read.Layout.Records)
+		session.mu.Unlock()
+	}
 	adapted := wm.AdaptWindowLayout(read.Layout, viewport, reportedDisplays(r))
 	answer := layoutView{
 		SchemaVersion: adapted.SchemaVersion,
@@ -134,7 +144,24 @@ func (s *Server) judgeWindowLayoutWrite(w http.ResponseWriter, r *http.Request, 
 	}
 	refusal := wm.ParseWindowLayoutWrite(value, stored.Items[dock.PreferenceWindowLayout])
 	if refusal == nil {
+		// The account's store now holds this session's layout, so the next read
+		// adopts the stored copy instead of treating the write as pending.
+		if session, found := s.windows.peek(s.conversationOf(r)); found {
+			session.mu.Lock()
+			session.desktop.AcceptPersistedRecords()
+			session.mu.Unlock()
+		}
 		return true
+	}
+	// A refused write stores nothing, so the session must not keep the changes
+	// that made the value unsaveable: otherwise every later write of the same
+	// session repeats the refusal (DASH-C-27).
+	if session, found := s.windows.peek(s.conversationOf(r)); found {
+		if current := wm.ReadWindowLayout(stored.Items[dock.PreferenceWindowLayout]); current.IsSupported {
+			session.mu.Lock()
+			session.desktop.RevertAdditions(current.Layout.Records)
+			session.mu.Unlock()
+		}
 	}
 	status := http.StatusBadRequest
 	code := "invalid_request"
