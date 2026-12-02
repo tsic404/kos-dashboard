@@ -35,8 +35,6 @@ const appObjectGroup = "apps.kos.tsic.top"
 type Config struct {
 	// Now supplies the clock; defaults to time.Now.
 	Now func() time.Time
-	// TokenTTL bounds one application token; zero uses DefaultTokenTTL.
-	TokenTTL time.Duration
 	// WindowTTL bounds one window registration; zero uses DefaultWindowTTL.
 	WindowTTL time.Duration
 	// Auditor records capability grants, revocations and uses (KOSD-C-14); nil
@@ -48,9 +46,12 @@ type Config struct {
 // short-lived tokens bound to them and the account's capability grants
 // (KOSD-C-75). It holds no cluster credential of its own.
 type Host struct {
-	mu        sync.Mutex
+	mu sync.Mutex
+	// mintMu serializes a handshake's mint-and-record with a close's
+	// revoke-and-remove, so a close cannot miss a token the control plane just
+	// minted and a late handshake cannot revive a closed window (KOSD-C-75).
+	mintMu    sync.Mutex
 	now       func() time.Time
-	tokenTTL  time.Duration
 	windowTTL time.Duration
 	auditor   controlplane.Auditor
 	windows   map[string]*Window
@@ -63,7 +64,6 @@ type Host struct {
 func New(config Config) *Host {
 	host := &Host{
 		now:       config.Now,
-		tokenTTL:  config.TokenTTL,
 		windowTTL: config.WindowTTL,
 		auditor:   config.Auditor,
 		windows:   make(map[string]*Window),
@@ -73,9 +73,6 @@ func New(config Config) *Host {
 	}
 	if host.now == nil {
 		host.now = time.Now
-	}
-	if host.tokenTTL <= 0 {
-		host.tokenTTL = DefaultTokenTTL
 	}
 	if host.windowTTL <= 0 {
 		host.windowTTL = DefaultWindowTTL
@@ -183,65 +180,171 @@ func (h *Host) Windows(conversation, account string) []Window {
 	return windows
 }
 
+// WindowTokenRequest names the window the console takes a token for (KOSD-C-75).
+type WindowTokenRequest struct {
+	// Application is the application identifier the declaration carries.
+	Application string
+	// Extension is the identifier of the extension the application belongs to.
+	Extension string
+	// WindowID is the window instance the token is bound to.
+	WindowID string
+	// Origin is the entry origin the window was opened from.
+	Origin string
+}
+
+// WindowToken is one token the control plane minted for a window: the value the
+// window receives once, and the deadline the control plane judges it by.
+type WindowToken struct {
+	// Value is the token; the host keeps only its digest (KOSD-C-14).
+	Value string
+	// ExpiresAt is the deadline the control plane recorded.
+	ExpiresAt time.Time
+}
+
+// TokenIssuer mints the token one window holds. The control plane owns the
+// token table and is the only point that judges a token (KOSD-C-86), so the host
+// relays a value it never chose instead of minting one the control plane would
+// refuse.
+type TokenIssuer interface {
+	IssueWindowToken(ctx context.Context, request WindowTokenRequest) (WindowToken, error)
+}
+
+// TokenRevoker ends one window's token at the control plane, which is what
+// closing a window does (KOSD-C-75). The control plane minted the token, so only
+// it can end it; the front supplies the session the token was minted with.
+type TokenRevoker interface {
+	RevokeWindowToken(ctx context.Context, windowID string) error
+}
+
+// pendingHandshake is one handshake the host already judged and whose token the
+// control plane is still minting.
+type pendingHandshake struct {
+	request      WindowTokenRequest
+	binding      TokenBinding
+	capabilities []string
+}
+
 // Handshake runs the console side of the `ready` handshake (KOSD-C-75): the
 // message origin must be the application origin the window was opened for, the
-// nonce must be the one the open answer handed the shell, and the message must be
-// a `ready` of this shape. Only then does it mint the token, and only once.
-func (h *Host) Handshake(registry *Registry, account, windowID, origin, nonce string, message []byte) (Init, error) {
+// nonce must be the one the open answer handed the shell, and the message must
+// be a `ready` of this shape. Only then does the control plane mint the token,
+// through issuer, and the host delivers it once.
+//
+// The mint runs outside the state lock: a slow control plane must not stop
+// every window from being read. It runs inside mintMu instead, which serializes
+// it with a close, so a close never misses the token a handshake just recorded
+// and a handshake that arrives later finds no open window to revive (KOSD-C-75).
+// The window is marked as handshaking for the duration, which is what keeps a
+// second handshake from taking a second token.
+func (h *Host) Handshake(ctx context.Context, registry *Registry, account, windowID, origin, nonce string,
+	message []byte, issuer TokenIssuer) (Init, error) {
+	if issuer == nil {
+		return Init{}, ErrTokenIssuerMissing
+	}
+	h.mintMu.Lock()
+	defer h.mintMu.Unlock()
+	pending, err := h.beginHandshake(registry, account, windowID, origin, nonce, message)
+	if err != nil {
+		return Init{}, err
+	}
+	token, err := issuer.IssueWindowToken(ctx, pending.request)
+	if err != nil {
+		h.abandonHandshake(windowID)
+		return Init{}, err
+	}
+	return h.finishHandshake(windowID, pending, token)
+}
+
+// beginHandshake judges one ready message and reserves the window's one
+// handshake. The reservation lasts until finishHandshake or abandonHandshake.
+func (h *Host) beginHandshake(registry *Registry, account, windowID, origin, nonce string,
+	message []byte) (pendingHandshake, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.pruneLocked()
 	window, found := h.windows[windowID]
 	if !found || window.Account != account {
-		return Init{}, ErrWindowUnknown
+		return pendingHandshake{}, ErrWindowUnknown
 	}
 	if window.State == InstanceStateError || window.State == InstanceStateClosing {
-		return Init{}, ErrAppUnavailable
+		return pendingHandshake{}, ErrAppUnavailable
 	}
 	entry, installed := registryApp(registry, window.AppID)
 	if !installed {
 		window.State = InstanceStateError
 		h.revokeWindowLocked(window.ID)
-		return Init{}, ErrAppUnavailable
+		return pendingHandshake{}, ErrAppUnavailable
 	}
 	if !sameOriginString(origin, window.Origin) {
-		return Init{}, ErrOriginMismatch
+		return pendingHandshake{}, ErrOriginMismatch
 	}
 	if !sameSecret(nonce, window.HandshakeNonce) {
-		return Init{}, ErrNonceMismatch
+		return pendingHandshake{}, ErrNonceMismatch
 	}
 	ready, err := DecodeReady(message)
 	if err != nil {
-		return Init{}, err
+		return pendingHandshake{}, err
 	}
 	if ready.Window != "" && ready.Window != window.ID {
+		return pendingHandshake{}, ErrWindowUnknown
+	}
+	if window.HasToken || window.handshaking {
+		return pendingHandshake{}, ErrHandshakeOnce
+	}
+	window.handshaking = true
+	capabilities := declaredPermissions(entry)
+	return pendingHandshake{
+		request: WindowTokenRequest{
+			Application: entry.ID,
+			Extension:   entry.Extension,
+			WindowID:    window.ID,
+			Origin:      window.Origin,
+		},
+		binding: TokenBinding{
+			AppID:       entry.ID,
+			Account:     account,
+			WindowID:    window.ID,
+			Permissions: capabilities,
+		},
+		capabilities: capabilities,
+	}, nil
+}
+
+// finishHandshake records the minted token's digest against the window and
+// answers the init payload. The value itself never stays here.
+func (h *Host) finishHandshake(windowID string, pending pendingHandshake, token WindowToken) (Init, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	window, found := h.windows[windowID]
+	if !found || window.Account != pending.binding.Account || !window.handshaking ||
+		window.State == InstanceStateClosing || window.State == InstanceStateError {
+		// The window ended while the control plane minted; the record it wrote
+		// expires on its own deadline (KOSD-C-75).
 		return Init{}, ErrWindowUnknown
 	}
-	if window.HasToken {
-		return Init{}, ErrHandshakeOnce
-	}
-	expires := h.now().Add(h.tokenTTL).UTC()
-	binding := TokenBinding{
-		AppID:       entry.ID,
-		Account:     account,
-		WindowID:    window.ID,
-		Permissions: declaredPermissions(entry),
-		ExpiresAt:   expires,
-	}
-	value, digest, err := Issue(binding)
-	if err != nil {
-		return Init{}, err
-	}
-	h.tokens[digest] = binding
+	binding := pending.binding
+	binding.ExpiresAt = token.ExpiresAt
+	h.tokens[DigestOf(token.Value)] = binding
+	window.handshaking = false
 	window.HasToken = true
 	window.State = InstanceStateNormal
 	return Init{
 		Type:         MessageInit,
-		Token:        value,
+		Token:        token.Value,
 		Theme:        DefaultTheme,
-		Capabilities: binding.Permissions,
-		ExpiresAt:    expires,
+		Capabilities: pending.capabilities,
+		ExpiresAt:    token.ExpiresAt,
 	}, nil
+}
+
+// abandonHandshake releases the reservation of a handshake whose mint failed, so
+// a retry may still deliver the token. A window that ended stays ended.
+func (h *Host) abandonHandshake(windowID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if window, found := h.windows[windowID]; found {
+		window.handshaking = false
+	}
 }
 
 // Authenticate resolves one application token. An expired or revoked token, a
@@ -317,15 +420,38 @@ type Declared struct {
 	BackendOrigin string
 }
 
-// Close closes one window and revokes its token (KOSD-C-75).
-func (h *Host) Close(account, windowID string) error {
+// Close ends one window and its token (KOSD-C-75). The control plane minted the
+// token, so the caller supplies the revoker that ends it; the window is removed
+// locally only after that call succeeds, which keeps a close the control plane
+// could not record open and retryable. It takes the same serialization a
+// handshake takes, so a token minted while this call waits is ended here and a
+// handshake that arrives afterwards finds no window to revive.
+func (h *Host) Close(ctx context.Context, account, windowID string, revoker TokenRevoker) error {
+	h.mintMu.Lock()
+	defer h.mintMu.Unlock()
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.pruneLocked()
 	window, found := h.windows[windowID]
 	if !found || window.Account != account {
+		h.mu.Unlock()
 		return ErrWindowUnknown
 	}
+	delivered := window.HasToken
+	h.mu.Unlock()
+	if delivered && revoker != nil {
+		if err := revoker.RevokeWindowToken(ctx, windowID); err != nil {
+			return fmt.Errorf("app host: end the window's token: %w", err)
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	window, found = h.windows[windowID]
+	if !found {
+		// Another close ended it while this one ended the token.
+		return nil
+	}
 	window.State = InstanceStateClosing
+	window.handshaking = false
 	h.revokeWindowLocked(windowID)
 	return nil
 }
@@ -333,11 +459,14 @@ func (h *Host) Close(account, windowID string) error {
 // RevokeAccount ends every window and token one account holds, which is what a
 // sign-out does (KOSD-C-75).
 func (h *Host) RevokeAccount(account string) {
+	h.mintMu.Lock()
+	defer h.mintMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, window := range h.windows {
 		if window.Account == account {
 			window.State = InstanceStateClosing
+			window.handshaking = false
 			h.revokeWindowLocked(window.ID)
 		}
 	}

@@ -553,6 +553,25 @@ func (d *Desktop) RequestClose(id string) CloseResult {
 	return CloseResult{Found: true, Closed: true}
 }
 
+// VetoClose decides one close before the window is removed. While the
+// application reports unsaved changes and its one veto of that period is
+// unspent, it spends the veto and reports the refusal; otherwise the caller may
+// remove the window with Close. Keeping the decision apart from the removal lets
+// a close whose token the control plane could not end leave the window in place
+// and retryable, with the veto already spent so the retry closes rather than
+// vetoing again (DASH-C-74).
+func (d *Desktop) VetoClose(id string) (found, vetoed bool) {
+	window := d.windowByID(id)
+	if window == nil {
+		return false, false
+	}
+	if window.State != StateError && window.IsUnsaved && !window.vetoUsed {
+		window.vetoUsed = true
+		return true, true
+	}
+	return true, false
+}
+
 // Close removes one window and reports whether it was open. The instances of
 // the application that were not closed stay.
 func (d *Desktop) Close(id string) bool {

@@ -6,6 +6,7 @@ package front
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -63,9 +64,12 @@ type Front struct {
 }
 
 // Stub serves the control-plane routes a window session needs and nothing
-// else: login trades a token, and the session read resolves the account.
+// else: login trades a token, the session read resolves the account, and the
+// window token route mints the value the front hands to a frame.
 func Stub(t *testing.T) *url.URL {
 	t.Helper()
+	var mu sync.Mutex
+	minted := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -73,6 +77,17 @@ func Stub(t *testing.T) *url.URL {
 			_, _ = w.Write([]byte(`{"token":"session-token","username":"` + Username + `","role":"Owner"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/auth/session":
 			_, _ = w.Write([]byte(`{"username":"` + Username + `"}`))
+		case r.Method == http.MethodPost && r.URL.Path == bff.WindowTokenPath:
+			mu.Lock()
+			minted++
+			value := fmt.Sprintf("app-token-%d", minted)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": value, "expiresAt": time.Now().UTC().Add(time.Hour),
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, bff.WindowTokenPath+"/"):
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"missing","stage":"read"}}`))

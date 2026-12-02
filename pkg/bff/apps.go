@@ -152,7 +152,16 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	init, err := s.host.Handshake(registry, account, r.PathValue("window"), ready.Origin, ready.Nonce, ready.Message)
+	token, ok := s.sessionToken(r)
+	if !ok {
+		writeFailure(w, http.StatusUnauthorized, "unauthenticated", "会话无效或已过期，请重新登录", "authorize")
+		return
+	}
+	// The control plane mints the token, as the console session that opened the
+	// window, so the value the frame receives is one the control plane can
+	// verify (KOSD-C-86).
+	init, err := s.host.Handshake(r.Context(), registry, account, r.PathValue("window"),
+		ready.Origin, ready.Nonce, ready.Message, sessionIssuer{server: s, token: token})
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, init)
@@ -161,6 +170,8 @@ func (s *Server) handshake(w http.ResponseWriter, r *http.Request) {
 		// A message the console cannot attribute to this frame is ignored: it
 		// yields no token and no state change (KOSD-C-75).
 		writeFailure(w, http.StatusForbidden, "permission_denied", err.Error(), "authorize")
+	case isWindowTokenCallError(err):
+		s.writeWindowTokenFailure(w, err)
 	default:
 		writeFailure(w, http.StatusBadRequest, "invalid_request", err.Error(), "validate")
 	}
@@ -180,8 +191,16 @@ func (s *Server) closeWindow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.host.Close(account, r.PathValue("window")); err != nil {
-		writeFailure(w, http.StatusNotFound, "not_found", err.Error(), "authorize")
+	// The control plane minted the token, so it ends it before the window goes:
+	// a close it could not record leaves the window open, so the same close can
+	// be retried (KOSD-C-75).
+	err := s.host.Close(r.Context(), account, r.PathValue("window"), sessionRevoker{server: s, token: token})
+	if errors.Is(err, apphost.ErrWindowUnknown) {
+		writeFailure(w, http.StatusNotFound, "not_found", apphost.ErrWindowUnknown.Error(), "authorize")
+		return
+	}
+	if err != nil {
+		s.writeWindowTokenFailure(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

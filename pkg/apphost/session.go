@@ -1,12 +1,9 @@
 package apphost
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"errors"
-	"fmt"
 	"time"
 )
 
@@ -17,8 +14,6 @@ const (
 	DefaultTokenTTL = 15 * time.Minute
 	// DefaultWindowTTL is how long a window instance stays registered.
 	DefaultWindowTTL = 12 * time.Hour
-	// tokenBytes is the entropy of one application token.
-	tokenBytes = 32
 )
 
 // The window states the app host reports (DASH-C-74).
@@ -68,6 +63,10 @@ var (
 	// ErrPermissionRevoked answers a capability the user withdrew: it stays
 	// refused until the user confirms it again (KOSD-C-75).
 	ErrPermissionRevoked = errors.New("permission was revoked by the user")
+	// ErrTokenIssuerMissing refuses a handshake no control-plane issuer can
+	// complete: the host never mints a token the control plane would not know
+	// (KOSD-C-86).
+	ErrTokenIssuerMissing = errors.New("the application token issuer is not configured")
 )
 
 // Window is one window instance an application runs in (KOSD-C-75). It binds
@@ -109,6 +108,10 @@ type Window struct {
 	// this and closes the instance before opening a fresh one, because the
 	// handshake delivers a token once per instance (KOSD-C-75).
 	HasToken bool `json:"hasToken"`
+	// handshaking marks an instance whose token the control plane is minting.
+	// It keeps a concurrent handshake from taking a second token while staying
+	// out of the delivered-token answer the shell reads (KOSD-C-75).
+	handshaking bool
 
 	// conversation is the browser session the instance belongs to. The opening
 	// set is browser session state, so two browsers of one account never share
@@ -132,18 +135,8 @@ type TokenBinding struct {
 	ExpiresAt time.Time
 }
 
-// Issue mints one token for a binding. It returns the value to deliver and the
-// digest to keep; the caller stores only the digest (KOSD-C-14).
-func Issue(binding TokenBinding) (value string, digest [sha256.Size]byte, err error) {
-	raw := make([]byte, tokenBytes)
-	if _, err := rand.Read(raw); err != nil {
-		return "", digest, fmt.Errorf("apphost: draw a token: %w", err)
-	}
-	value = base64.RawURLEncoding.EncodeToString(raw)
-	return value, sha256.Sum256([]byte(value)), nil
-}
-
-// DigestOf names the stored form of one token value.
+// DigestOf names the stored form of one token value. The host keeps the digest
+// of the token the control plane minted, never the value (KOSD-C-14).
 func DigestOf(value string) [sha256.Size]byte {
 	return sha256.Sum256([]byte(value))
 }

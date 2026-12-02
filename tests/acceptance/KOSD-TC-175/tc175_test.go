@@ -13,13 +13,17 @@ package kosdtc175
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 
 	"github.com/tsic404/kos-dashboard/pkg/apphost"
+	"github.com/tsic404/kos-dashboard/pkg/bff"
 	"github.com/tsic404/kos-dashboard/tests/acceptance/front"
 )
 
@@ -90,7 +95,10 @@ func TestKOSDTC175InstanceCheck(t *testing.T) {
 		map[string][]byte{"index.html": []byte("<!doctype html><title>media</title>")}); err != nil {
 		t.Fatalf("publish the application assets: %v", err)
 	}
-	desktop := front.StartWithAssets(t, upstream, assets, contribution)
+	// The front takes each window's token from the control plane; the harness
+	// account surface mounts sessions only, so the case composes the token
+	// routes a deployment serves (KOSD-C-75, KOSD-C-86).
+	desktop := front.StartWithAssets(t, withWindowTokens(t, upstream), assets, contribution)
 	before := clusterState(t, cluster)
 
 	// The shell judges liveness against the front's clock. The case moves that
@@ -132,6 +140,39 @@ func TestKOSDTC175InstanceCheck(t *testing.T) {
 	if current := clusterState(t, cluster); current != before {
 		t.Fatalf("cluster after the window traffic = %q, want %q", current, before)
 	}
+}
+
+// withWindowTokens composes the harness account surface with the window token
+// routes a deployment serves, so the front's handshake takes a value the
+// control plane wrote instead of minting one (KOSD-C-75, KOSD-C-86).
+func withWindowTokens(t *testing.T, upstream *url.URL) *url.URL {
+	t.Helper()
+	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	var minted atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+bff.WindowTokenPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":     fmt.Sprintf("window-token-%d", minted.Add(1)),
+			"expiresAt": time.Now().UTC().Add(time.Hour),
+		})
+	})
+	mux.HandleFunc("DELETE "+bff.WindowTokenPath+"/{window}", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.Handle("/", proxy)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	composed, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parse the composed control-plane URL: %v", err)
+	}
+	return composed
 }
 
 // nodeSummary matches the test runner's own count lines, so the case can read
