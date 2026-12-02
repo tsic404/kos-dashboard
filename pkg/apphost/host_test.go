@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -80,12 +81,77 @@ func manifestWithPermissions(t *testing.T, permissions ...string) map[string]any
 	return document
 }
 
-// fixture is one host, its registry and the clock the host reads.
+// fixture is one host, its registry, the clock the host reads and the issuer
+// the control plane would supply.
 type fixture struct {
 	host     *apphost.Host
 	registry *apphost.Registry
 	clock    *clock
 	audit    *recorder
+	issuer   *fakeIssuer
+	revoker  *fakeRevoker
+}
+
+// fakeIssuer mints the tokens a case hands to windows, the way the control
+// plane does: the host only relays them, and the deadline comes from the
+// control plane rather than from the host clock. entered and release let a case
+// hold one mint open, so it can drive a close into the window between the call
+// and its answer.
+type fakeIssuer struct {
+	mu      sync.Mutex
+	clock   *clock
+	count   int
+	entered chan struct{}
+	release chan struct{}
+}
+
+// IssueWindowToken mints one distinct value per handshake.
+func (f *fakeIssuer) IssueWindowToken(ctx context.Context, _ apphost.WindowTokenRequest) (apphost.WindowToken, error) {
+	if f.entered != nil {
+		f.entered <- struct{}{}
+	}
+	if f.release != nil {
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return apphost.WindowToken{}, ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.count++
+	return apphost.WindowToken{
+		Value:     fmt.Sprintf("window-token-%d", f.count),
+		ExpiresAt: f.clock.Now().Add(apphost.DefaultTokenTTL).UTC(),
+	}, nil
+}
+
+// fakeRevoker ends window tokens the way the control plane would. fail makes the
+// next call fail, so a case can prove a close it could not record stays
+// retryable.
+type fakeRevoker struct {
+	mu      sync.Mutex
+	revoked []string
+	fail    error
+}
+
+// RevokeWindowToken records one ended window, or answers the configured
+// failure.
+func (f *fakeRevoker) RevokeWindowToken(_ context.Context, windowID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail != nil {
+		return f.fail
+	}
+	f.revoked = append(f.revoked, windowID)
+	return nil
+}
+
+// revocations lists the windows whose tokens this revoker ended.
+func (f *fakeRevoker) revocations() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.revoked...)
 }
 
 // newFixture builds a host over one installed application.
@@ -98,6 +164,8 @@ func newFixture(t *testing.T) fixture {
 		registry: loaded(t, contributionOf(t, "files-ext", "files", apphost.PhaseReady, manifestDoc(t))),
 		clock:    now,
 		audit:    audit,
+		issuer:   &fakeIssuer{clock: now},
+		revoker:  &fakeRevoker{},
 	}
 }
 
@@ -108,8 +176,8 @@ func handshake(t *testing.T, fixture fixture, conversation, account, appID strin
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	init, err := fixture.host.Handshake(fixture.registry, account, window.ID,
-		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID))
+	init, err := fixture.host.Handshake(context.Background(), fixture.registry, account, window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer)
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
@@ -147,16 +215,16 @@ func TestHandshakeDeliversTheTokenOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	init, err := fixture.host.Handshake(fixture.registry, "owner", window.ID,
-		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID))
+	init, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer)
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
 	if init.Token == "" || init.Type != apphost.MessageInit {
 		t.Fatalf("init = %+v, want an init message with a token", init)
 	}
-	if _, err := fixture.host.Handshake(fixture.registry, "owner", window.ID,
-		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID)); !errors.Is(err, apphost.ErrHandshakeOnce) {
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer); !errors.Is(err, apphost.ErrHandshakeOnce) {
 		t.Fatalf("second handshake = %v, want %v (KOSD-C-75)", err, apphost.ErrHandshakeOnce)
 	}
 	if binding, err := fixture.host.Authenticate(init.Token); err != nil ||
@@ -171,8 +239,8 @@ func TestReopenAfterHandshakeAdvertisesTheDeliveredToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if _, err := fixture.host.Handshake(fixture.registry, "owner", first.ID,
-		"https://files.apps.example.test", first.HandshakeNonce, readyMessage(t, first.ID)); err != nil {
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", first.ID,
+		"https://files.apps.example.test", first.HandshakeNonce, readyMessage(t, first.ID), fixture.issuer); err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
 	// A shell that lost its own record (a reload) asks to open the same single
@@ -186,7 +254,7 @@ func TestReopenAfterHandshakeAdvertisesTheDeliveredToken(t *testing.T) {
 	if isNew || reused.ID != first.ID || !reused.HasToken {
 		t.Fatalf("reopen = %+v, isNew=%v, want the same instance marked as delivered", reused, isNew)
 	}
-	if err := fixture.host.Close("owner", reused.ID); err != nil {
+	if err := fixture.host.Close(context.Background(), "owner", reused.ID, fixture.revoker); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	fresh, isNew, err := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
@@ -196,8 +264,8 @@ func TestReopenAfterHandshakeAdvertisesTheDeliveredToken(t *testing.T) {
 	if !isNew || fresh.ID == reused.ID || fresh.HasToken {
 		t.Fatalf("fresh open = %+v, isNew=%v, want a new instance without a token", fresh, isNew)
 	}
-	if _, err := fixture.host.Handshake(fixture.registry, "owner", fresh.ID,
-		"https://files.apps.example.test", fresh.HandshakeNonce, readyMessage(t, fresh.ID)); err != nil {
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", fresh.ID,
+		"https://files.apps.example.test", fresh.HandshakeNonce, readyMessage(t, fresh.ID), fixture.issuer); err != nil {
 		t.Fatalf("handshake after the reload recovery: %v", err)
 	}
 }
@@ -230,16 +298,16 @@ func TestSecondBrowserMountsItsOwnSingleInstance(t *testing.T) {
 func TestHandshakeRefusesAnotherOriginAndAnotherNonce(t *testing.T) {
 	fixture := newFixture(t)
 	window, _, _ := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
-	if _, err := fixture.host.Handshake(fixture.registry, "owner", window.ID,
-		"https://evil.example.test", window.HandshakeNonce, readyMessage(t, window.ID)); !errors.Is(err, apphost.ErrOriginMismatch) {
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://evil.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer); !errors.Is(err, apphost.ErrOriginMismatch) {
 		t.Fatalf("handshake from another origin = %v, want %v", err, apphost.ErrOriginMismatch)
 	}
-	if _, err := fixture.host.Handshake(fixture.registry, "owner", window.ID,
-		"https://files.apps.example.test", "other", readyMessage(t, window.ID)); !errors.Is(err, apphost.ErrNonceMismatch) {
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", "other", readyMessage(t, window.ID), fixture.issuer); !errors.Is(err, apphost.ErrNonceMismatch) {
 		t.Fatalf("handshake with another nonce = %v, want %v", err, apphost.ErrNonceMismatch)
 	}
-	if _, err := fixture.host.Handshake(fixture.registry, "owner", window.ID,
-		"https://files.apps.example.test", window.HandshakeNonce, []byte(`{"type":"unknown"}`)); err == nil {
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, []byte(`{"type":"unknown"}`), fixture.issuer); err == nil {
 		t.Fatal("unknown message accepted, want it ignored without a token (KOSD-C-75)")
 	}
 }
@@ -247,8 +315,8 @@ func TestHandshakeRefusesAnotherOriginAndAnotherNonce(t *testing.T) {
 func TestTokenExpiresAndCloseRevokesIt(t *testing.T) {
 	fixture := newFixture(t)
 	window, _, _ := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
-	init, err := fixture.host.Handshake(fixture.registry, "owner", window.ID,
-		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID))
+	init, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer)
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
@@ -258,22 +326,22 @@ func TestTokenExpiresAndCloseRevokesIt(t *testing.T) {
 	}
 
 	// An expired token requires reopening the window (KOSD-C-75).
-	if err := fixture.host.Close("owner", window.ID); err != nil {
+	if err := fixture.host.Close(context.Background(), "owner", window.ID, fixture.revoker); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	reopened, isNew, err := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
 	if err != nil || !isNew || reopened.ID == window.ID {
 		t.Fatalf("reopen = %+v, %v, %v, want a fresh instance", reopened, isNew, err)
 	}
-	fresh, err := fixture.host.Handshake(fixture.registry, "owner", reopened.ID,
-		"https://files.apps.example.test", reopened.HandshakeNonce, readyMessage(t, reopened.ID))
+	fresh, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", reopened.ID,
+		"https://files.apps.example.test", reopened.HandshakeNonce, readyMessage(t, reopened.ID), fixture.issuer)
 	if err != nil {
 		t.Fatalf("handshake after expiry: %v", err)
 	}
 	if _, err := fixture.host.Authenticate(fresh.Token); err != nil {
 		t.Fatalf("fresh token: %v", err)
 	}
-	if err := fixture.host.Close("owner", reopened.ID); err != nil {
+	if err := fixture.host.Close(context.Background(), "owner", reopened.ID, fixture.revoker); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	if _, err := fixture.host.Authenticate(fresh.Token); !errors.Is(err, apphost.ErrTokenInvalid) {
@@ -284,8 +352,8 @@ func TestTokenExpiresAndCloseRevokesIt(t *testing.T) {
 func TestUninstallEntersErrorStateAndRefusesReopen(t *testing.T) {
 	fixture := newFixture(t)
 	window, _, _ := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
-	init, err := fixture.host.Handshake(fixture.registry, "owner", window.ID,
-		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID))
+	init, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer)
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
@@ -311,12 +379,14 @@ func TestPermissionGrantUseAndRevoke(t *testing.T) {
 		host: apphost.New(apphost.Config{Now: now.Now, Auditor: audit}),
 		registry: loaded(t, contributionOf(t, "files-ext", "files", apphost.PhaseReady,
 			manifestWithPermissions(t, apphost.PermissionNotifications, apphost.PermissionClipboardRead))),
-		clock: now,
-		audit: audit,
+		clock:   now,
+		audit:   audit,
+		issuer:  &fakeIssuer{clock: now},
+		revoker: &fakeRevoker{},
 	}
 	window, _, _ := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
-	init, err := fixture.host.Handshake(fixture.registry, "owner", window.ID,
-		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID))
+	init, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer)
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
@@ -391,5 +461,96 @@ func TestAnotherAccountDoesNotLoseItsWindows(t *testing.T) {
 	fixture.host.Apply(gone, "owner")
 	if windows := fixture.host.Windows("browser-a", "owner"); len(windows) != 1 || windows[0].State != apphost.InstanceStateError {
 		t.Fatalf("owner windows after its own empty read = %+v, want the error state", windows)
+	}
+}
+
+// TestCloseWaitsForAnInFlightHandshake pins the race a close and a handshake
+// would otherwise share: the close waits for the mint, ends the token the
+// handshake recorded, and no handshake arriving afterwards revives the window
+// (KOSD-C-75).
+func TestCloseWaitsForAnInFlightHandshake(t *testing.T) {
+	fixture := newFixture(t)
+	fixture.issuer.entered = make(chan struct{})
+	fixture.issuer.release = make(chan struct{})
+	window, _, err := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	message := readyMessage(t, window.ID)
+	type handshakeResult struct {
+		init apphost.Init
+		err  error
+	}
+	handshaked := make(chan handshakeResult, 1)
+	go func() {
+		init, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+			"https://files.apps.example.test", window.HandshakeNonce, message, fixture.issuer)
+		handshaked <- handshakeResult{init: init, err: err}
+	}()
+	<-fixture.issuer.entered
+
+	closed := make(chan error, 1)
+	go func() {
+		closed <- fixture.host.Close(context.Background(), "owner", window.ID, fixture.revoker)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("close returned while a handshake was still minting the window's token")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(fixture.issuer.release)
+	result := <-handshaked
+	if result.err != nil {
+		t.Fatalf("handshake: %v", result.err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if revoked := fixture.revoker.revocations(); len(revoked) != 1 || revoked[0] != window.ID {
+		t.Fatalf("revoked = %v, want the token that landed with the close", revoked)
+	}
+	if _, err := fixture.host.Authenticate(result.init.Token); !errors.Is(err, apphost.ErrTokenInvalid) {
+		t.Fatalf("token after close = %v, want it ended (KOSD-C-75)", err)
+	}
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, message, fixture.issuer); !errors.Is(err, apphost.ErrWindowUnknown) &&
+		!errors.Is(err, apphost.ErrAppUnavailable) {
+		t.Fatalf("handshake after close = %v, want it refused", err)
+	}
+}
+
+// TestCloseTheControlPlaneRefusedStaysRetryable pins the recovery shape of a
+// close whose token could not be ended: the window and the token stay usable and
+// the same close, retried, ends both (KOSD-C-75).
+func TestCloseTheControlPlaneRefusedStaysRetryable(t *testing.T) {
+	fixture := newFixture(t)
+	init := handshake(t, fixture, "browser-a", "owner", "files")
+	windows := fixture.host.Windows("browser-a", "owner")
+	if len(windows) != 1 {
+		t.Fatalf("windows = %+v, want the opened instance", windows)
+	}
+	windowID := windows[0].ID
+
+	fixture.revoker.fail = errors.New("the control plane is unavailable")
+	if err := fixture.host.Close(context.Background(), "owner", windowID, fixture.revoker); err == nil {
+		t.Fatal("close with an unavailable control plane reported success")
+	}
+	if _, err := fixture.host.Authenticate(init.Token); err != nil {
+		t.Fatalf("token after a refused close = %v, want it still usable", err)
+	}
+	if windows := fixture.host.Windows("browser-a", "owner"); len(windows) != 1 || windows[0].ID != windowID {
+		t.Fatalf("windows after a refused close = %+v, want the window open", windows)
+	}
+
+	fixture.revoker.fail = nil
+	if err := fixture.host.Close(context.Background(), "owner", windowID, fixture.revoker); err != nil {
+		t.Fatalf("retried close: %v", err)
+	}
+	if _, err := fixture.host.Authenticate(init.Token); !errors.Is(err, apphost.ErrTokenInvalid) {
+		t.Fatalf("token after the retried close = %v, want it ended", err)
+	}
+	if revoked := fixture.revoker.revocations(); len(revoked) != 1 || revoked[0] != windowID {
+		t.Fatalf("revoked = %v, want the retried window", revoked)
 	}
 }

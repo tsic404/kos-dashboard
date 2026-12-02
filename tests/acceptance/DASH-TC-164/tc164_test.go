@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/tsic404/kos-dashboard/pkg/bff"
 	"github.com/tsic404/kos-dashboard/tests/acceptance/front"
 )
 
@@ -25,13 +26,16 @@ const (
 	// The declared applications: the one whose window is opened and therefore
 	// active, another one that declares an entry origin but never opens a
 	// window, and an origin nothing declares (KOSD-C-87).
-	readerAppID   = "files"
-	readerOrigin  = "https://files.apps.example.test"
-	otherAppID    = "notes"
-	otherOrigin   = "https://notes.apps.example.test"
-	ghostOrigin   = "https://ghost.example.test"
-	readPath      = "/api/v1/resources/Application"
-	sessionToken  = "session-token"
+	readerAppID  = "files"
+	readerOrigin = "https://files.apps.example.test"
+	otherAppID   = "notes"
+	otherOrigin  = "https://notes.apps.example.test"
+	ghostOrigin  = "https://ghost.example.test"
+	readPath     = "/api/v1/resources/Application"
+	sessionToken = "session-token"
+	// windowToken is the value the control plane mints; the handshake must
+	// deliver exactly it, never one the front made up (KOSD-C-86).
+	windowToken   = "application-token"
 	protectedBody = `{"items":[{"ref":{"kind":"Application","namespace":"default","name":"files"},` +
 		`"observedAt":"2026-11-17T00:00:00Z","stale":false,` +
 		`"object":{"metadata":{"name":"files"}}}]}`
@@ -133,6 +137,13 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"token":"` + sessionToken + `","username":"` + front.Username + `","role":"Owner"}`))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/auth/session":
 		_, _ = w.Write([]byte(`{"username":"` + front.Username + `"}`))
+	case r.Method == http.MethodPost && r.URL.Path == bff.WindowTokenPath:
+		// The control plane mints the window token; the case trusts exactly
+		// that value when the read comes back (KOSD-C-75).
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"token":"` + windowToken + `","expiresAt":"2026-03-01T13:00:00Z"}`))
+	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, bff.WindowTokenPath+"/"):
+		w.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == readPath:
 		c.mu.Lock()
 		c.calls = append(c.calls, upstreamCall{
@@ -276,6 +287,10 @@ func TestTC164ForwardsTheApplicationTokenAndPermitsOnlyItsOwnOrigin(t *testing.T
 		front.Contribution(t, manifestOf(otherAppID, otherOrigin)),
 	)
 	token := appToken(t, browser, readerAppID, readerOrigin)
+	if token != windowToken {
+		t.Fatalf("handshake token = %q, want the control plane's %q: the front must relay, not mint (KOSD-C-86)",
+			token, windowToken)
+	}
 	control.trust(token)
 
 	// The preflight names the one source the application declared and the two

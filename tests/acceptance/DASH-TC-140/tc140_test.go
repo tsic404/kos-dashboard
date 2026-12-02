@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,7 +20,9 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/tests/acceptance/harness"
@@ -130,6 +133,23 @@ func startControlPlane(t *testing.T, shell *harness.Shell, apps *registry) *http
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": apps.items()})
+	})
+	// The control plane mints one token per window and ends it on close; the
+	// case composes that route so the front's handshake takes the value from
+	// the same surface a deployment serves (KOSD-C-75, KOSD-C-86).
+	var minted atomic.Int64
+	mux.HandleFunc("POST "+bff.WindowTokenPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"token":     fmt.Sprintf("app-token-%d", minted.Add(1)),
+			"expiresAt": time.Now().UTC().Add(time.Hour),
+		})
+	})
+	mux.HandleFunc("DELETE "+bff.WindowTokenPath+"/{window}", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.Handle("/", proxy)
 	server := httptest.NewServer(mux)

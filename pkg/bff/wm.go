@@ -1,6 +1,7 @@
 package bff
 
 import (
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -474,7 +475,8 @@ func (s *Server) crashDesktopWindow(w http.ResponseWriter, r *http.Request) {
 // restartDesktopWindow recovers one error window. The desktop window keeps its
 // instance key; a fresh application instance carries its new token (DASH-C-74).
 func (s *Server) restartDesktopWindow(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.csrfOrRefuse(w, r); !ok {
+	token, ok := s.csrfOrRefuse(w, r)
+	if !ok {
 		return
 	}
 	registry, account, ok := s.appsAndAccount(w, r)
@@ -486,25 +488,52 @@ func (s *Server) restartDesktopWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session.mu.Lock()
-	defer session.mu.Unlock()
 	current, found := session.desktop.Window(window)
 	if !found {
+		session.mu.Unlock()
 		writeFailure(w, http.StatusNotFound, "not_found", wm.ErrWindowUnknown.Error(), "authorize")
 		return
 	}
-	if !session.desktop.Restart(window) {
+	if current.State != wm.StateError {
+		session.mu.Unlock()
 		writeFailure(w, http.StatusConflict, "failed_precondition", "只有错误态的窗口可以重启", "authorize")
 		return
 	}
-	if previous := session.instances[window]; previous != "" {
-		_ = s.host.Close(account, previous)
+	previous := session.instances[window]
+	session.mu.Unlock()
+	// The control plane minted the previous instance's token, so the restart
+	// ends it there before the next instance takes its own (KOSD-C-75). A
+	// revocation it could not record leaves the window in its error state and
+	// the instance registered, so the same restart can be retried.
+	if previous != "" {
+		if err := s.host.Close(r.Context(), account, previous, sessionRevoker{server: s, token: token}); err != nil &&
+			!errors.Is(err, apphost.ErrWindowUnknown) {
+			s.writeWindowTokenFailure(w, err)
+			return
+		}
 	}
+	session.mu.Lock()
+	if current, found := session.desktop.Window(window); !found || current.State != wm.StateError {
+		session.mu.Unlock()
+		writeFailure(w, http.StatusConflict, "failed_precondition", "只有错误态的窗口可以重启", "authorize")
+		return
+	}
+	if !session.desktop.Restart(window) {
+		session.mu.Unlock()
+		writeFailure(w, http.StatusConflict, "failed_precondition", "只有错误态的窗口可以重启", "authorize")
+		return
+	}
+	session.mu.Unlock()
 	instance, _, err := s.host.Open(registry, s.conversationOf(r), account, current.Application)
 	if err != nil {
+		session.mu.Lock()
 		session.desktop.Fail(window, "应用未安装或已进入错误态，无法重启")
+		session.mu.Unlock()
 		writeFailure(w, http.StatusConflict, "failed_precondition", "应用未安装或已进入错误态，无法重启", "authorize")
 		return
 	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
 	session.instances[window] = instance.ID
 	session.desktop.Settle(window)
 	answer := s.sessionAnswer(session, window)
@@ -540,21 +569,34 @@ func (s *Server) closeDesktopWindow(w http.ResponseWriter, r *http.Request) {
 	session := s.windows.get(s.conversationOf(r))
 	s.reconcileLayout(session, r)
 	session.mu.Lock()
-	defer session.mu.Unlock()
 	window := r.PathValue("window")
-	result := session.desktop.RequestClose(window)
+	found, vetoed := session.desktop.VetoClose(window)
+	instance := session.instances[window]
+	session.mu.Unlock()
 	switch {
-	case !result.Found:
+	case !found:
 		writeFailure(w, http.StatusNotFound, "not_found", wm.ErrWindowUnknown.Error(), "authorize")
-	case result.Vetoed:
+		return
+	case vetoed:
 		writeFailure(w, http.StatusConflict, "close_vetoed", "应用有未保存的更改，关闭已被否决", "authorize")
-	case result.Closed:
-		if instance := session.instances[window]; instance != "" {
-			_ = s.host.Close(account, instance)
-			delete(session.instances, window)
-		}
-		writeJSON(w, http.StatusOK, s.sessionAnswer(session, ""))
+		return
 	}
+	// The control plane minted this instance's token, so closing the window ends
+	// it there first: a close it could not record leaves the window open and the
+	// veto spent, so the same close can be retried (KOSD-C-75).
+	if instance != "" {
+		if err := s.host.Close(r.Context(), account, instance, sessionRevoker{server: s, token: token}); err != nil &&
+			!errors.Is(err, apphost.ErrWindowUnknown) {
+			s.writeWindowTokenFailure(w, err)
+			return
+		}
+	}
+	session.mu.Lock()
+	session.desktop.Close(window)
+	delete(session.instances, window)
+	answer := s.sessionAnswer(session, "")
+	session.mu.Unlock()
+	writeJSON(w, http.StatusOK, answer)
 }
 
 // listDesktopWorkspaces reports the session's workspaces and which one is
