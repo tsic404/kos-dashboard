@@ -3,9 +3,11 @@
 // The preflight needs neither cookie nor token and names only GET, HEAD and
 // Authorization; inactive or undeclared origins get neither cross-origin
 // permission nor protected content; a refused token stays readable by the
-// correct origin; undecidable validity or scope answers service unavailable on
-// both sides, never an empty success or another class (DASH-AC-72, DASH-C-75,
-// KOSD-C-86, KOSD-C-87).
+// correct origin; an out-of-scope read and a write are refused in the same
+// permission-denied class through the BFF and directly, with no content, no
+// applied write and the window token still upstream; undecidable validity or
+// scope answers service unavailable on both sides, never an empty success or
+// another class (DASH-AC-72, DASH-C-75, KOSD-C-85, KOSD-C-86, KOSD-C-87).
 package dashtc164
 
 import (
@@ -46,6 +48,11 @@ const (
 	// of the other two (KOSD-C-86).
 	unavailableBody = `{"error":{"code":"service_unavailable","message":"无法确定令牌有效性或授权",` +
 		`"stage":"authorize","retryable":true,"requiresUserAction":false,"sideEffects":"none"}}`
+	// An out-of-scope single read and every write are refused in one category,
+	// with no content and no side effect (KOSD-C-85, KOSD-C-86).
+	outOfScopePath = "/api/v1/resources/Application/other-app"
+	deniedBody     = `{"error":{"code":"permission_denied","message":"请求超出应用令牌的读取范围或写入了控制面",` +
+		`"stage":"authorize","retryable":false,"requiresUserAction":false,"sideEffects":"none"}}`
 )
 
 // manifestOf renders one declared window application.
@@ -129,6 +136,18 @@ func (c *controlPlane) last(path string) (upstreamCall, bool) {
 	return upstreamCall{}, false
 }
 
+// lastCall returns the newest recorded call of one method and route.
+func (c *controlPlane) lastCall(method, path string) (upstreamCall, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for index := len(c.calls) - 1; index >= 0; index-- {
+		if c.calls[index].path == path && c.calls[index].method == method {
+			return c.calls[index], true
+		}
+	}
+	return upstreamCall{}, false
+}
+
 // serve answers one control-plane request.
 func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -144,7 +163,7 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"token":"` + windowToken + `","expiresAt":"2026-03-01T13:00:00Z"}`))
 	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, bff.WindowTokenPath+"/"):
 		w.WriteHeader(http.StatusNoContent)
-	case r.URL.Path == readPath:
+	case r.URL.Path == readPath && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 		c.mu.Lock()
 		c.calls = append(c.calls, upstreamCall{
 			method: r.Method, path: r.URL.Path,
@@ -166,6 +185,31 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(protectedBody))
+	case r.URL.Path == readPath || r.URL.Path == outOfScopePath:
+		// Scope and the write set belong to the control plane: an out-of-scope
+		// single read and every write are refused in one category, without
+		// content and without applying anything (KOSD-C-85, KOSD-C-86).
+		c.mu.Lock()
+		c.calls = append(c.calls, upstreamCall{
+			method: r.Method, path: r.URL.Path,
+			authorization: r.Header.Get("Authorization"),
+			origin:        r.Header.Get("Origin"),
+			cookie:        r.Header.Get("Cookie"),
+		})
+		trusted := "Bearer " + c.token
+		degraded := c.degraded
+		c.mu.Unlock()
+		switch {
+		case degraded:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(unavailableBody))
+		case r.Header.Get("Authorization") != trusted:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(refusalBody))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(deniedBody))
+		}
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"missing","stage":"read"}}`))
@@ -422,6 +466,74 @@ func TestTC164ForwardsTheApplicationTokenAndPermitsOnlyItsOwnOrigin(t *testing.T
 	}
 	if forged.header.Get("Access-Control-Allow-Credentials") != "" {
 		t.Fatal("the refused-token answer allows credentialed cross-origin access")
+	}
+
+	// An out-of-scope single read and a write, each through the BFF and
+	// directly, are refused by the control plane in one category: the same
+	// permission-denied answer, no protected content, no applied write, and the
+	// upstream Authorization still the window token rather than the console
+	// session (KOSD-C-85, KOSD-C-86, KOSD-C-12).
+	refused := func(label string, through answer, direct answer) string {
+		t.Helper()
+		if through.status != http.StatusForbidden {
+			t.Fatalf("%s through the BFF = %d %v, want %d", label, through.status, through.body, http.StatusForbidden)
+		}
+		if code := errorCode(through.decoded); code != "permission_denied" {
+			t.Fatalf("%s through the BFF = %d %v, want permission_denied", label, through.status, through.body)
+		}
+		if direct.status != through.status || direct.body != through.body {
+			t.Fatalf("%s direct = %d %v, want the BFF answer %d %v",
+				label, direct.status, direct.body, through.status, through.body)
+		}
+		if _, carries := through.decoded["items"]; carries {
+			t.Fatalf("%s carries protected content: %v", label, through.decoded)
+		}
+		if failure, _ := through.decoded["error"].(map[string]any); failure["sideEffects"] != "none" {
+			t.Fatalf("%s does not mark the refusal as side-effect free: %v", label, through.decoded)
+		}
+		return errorCode(through.decoded)
+	}
+
+	outOfScope := call(t, browser.Server.URL, http.MethodGet, outOfScopePath, http.Header{
+		"Origin": {readerOrigin}, "Authorization": {"Bearer " + token},
+	})
+	directOutOfScope := call(t, control.server.URL, http.MethodGet, outOfScopePath, http.Header{
+		"Origin": {readerOrigin}, "Authorization": {"Bearer " + token},
+	})
+	refusalClass := refused("out-of-scope read", outOfScope, directOutOfScope)
+
+	write := call(t, browser.Server.URL, http.MethodPost, readPath, http.Header{
+		"Origin": {readerOrigin}, "Authorization": {"Bearer " + token},
+	})
+	directWrite := call(t, control.server.URL, http.MethodPost, readPath, http.Header{
+		"Origin": {readerOrigin}, "Authorization": {"Bearer " + token},
+	})
+	if writeClass := refused("write", write, directWrite); writeClass != refusalClass {
+		t.Fatalf("write refusal = %q, want the out-of-scope read's %q", writeClass, refusalClass)
+	}
+
+	// The BFF added no write path of its own and replaced no identity: both
+	// attempts reached the control plane with the window token and no console
+	// cookie (KOSD-C-86).
+	for _, sent := range []struct {
+		label  string
+		method string
+		path   string
+	}{
+		{"out-of-scope read", http.MethodGet, outOfScopePath},
+		{"write", http.MethodPost, readPath},
+	} {
+		received, found := control.lastCall(sent.method, sent.path)
+		if !found {
+			t.Fatalf("%s never reached the control plane", sent.label)
+		}
+		if received.authorization != "Bearer "+token {
+			t.Fatalf("%s upstream Authorization = %q, want the window token unchanged",
+				sent.label, received.authorization)
+		}
+		if received.cookie != "" {
+			t.Fatalf("%s upstream Cookie = %q, want no console cookie", sent.label, received.cookie)
+		}
 	}
 
 	// When the control plane cannot determine token validity or authorization,
