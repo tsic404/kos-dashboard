@@ -602,7 +602,12 @@ test("壳内可新建工作区并把窗口移入；新窗口按当前工作区�
   // The window opened in the current workspace, named by the request.
   assert.deepEqual(opened, ["main"]);
   assert.match(root.innerHTML, /data-taskbar-window="window-1"/);
-  assert.match(root.innerHTML, /data-command="workspace-create"/, "任务栏没有新建工作区的入口");
+  assert.doesNotMatch(root.innerHTML, /data-command="workspace"/, "单一工作区不应出现切换器");
+
+  // One workspace shows no switcher, so the create entry lives in the tray's
+  // quick settings (DASH-C-74, DASH-C-77).
+  await app.handleClick(click({ "data-command": "tray" }));
+  assert.match(root.innerHTML, /data-command="workspace-create"/, "托盘没有新建工作区的入口");
 
   // Creating a workspace makes it current and leaves the existing window in its
   // own workspace, so the taskbar of the new one is empty (DASH-C-74).

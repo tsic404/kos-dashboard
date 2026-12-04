@@ -6,6 +6,7 @@
 // has no global top bar (DASH-AC-75, DASH-C-74, DASH-C-77).
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { createApi } from "../../../pkg/bff/assets/shell/api.js";
@@ -154,6 +155,36 @@ function nodeOf(container, id) {
   return container.children.find((node) => node.getAttribute("data-window") === id) || null;
 }
 
+test("桌面有壁纸与快捷方式，底栏是横向居中条且 dock 内联不折叠", async () => {
+  const { app, root } = startShell(surfaces());
+  await app.start();
+
+  assert.match(root.innerHTML, /data-desktop/, "没有桌面");
+  assert.match(root.innerHTML, /class="wallpaper"/, "桌面没有壁纸");
+  assert.match(root.innerHTML, /data-shortcut="app:files"/, "桌面没有已安装应用的快捷方式");
+  assert.match(root.innerHTML, /data-shortcut="page:appstore"/, "桌面没有页面快捷方式");
+
+  const bar = root.innerHTML.match(/<footer class="dockbar"[\s\S]*?<\/footer>/);
+  assert.ok(bar, "没有底部任务栏");
+  const markup = bar[0];
+  assert.match(markup, /data-dockbar/, "任务栏缺少底栏标记");
+  const center = markup.match(/<nav class="dockbar-center"[\s\S]*?<\/nav>/);
+  assert.ok(center, "任务栏没有居中的横向分组");
+  assert.match(center[0], /data-launcher-entry="start"/, "开始入口不在中间分组");
+  assert.match(center[0], /data-search-entry/, "搜索入口不在中间分组");
+  assert.match(center[0], /data-dock/, "dock 不在中间分组里");
+  assert.match(center[0], /dock-tasks/, "窗口按钮不在中间分组里");
+  assert.match(markup, /class="tray"/, "托盘不在底栏右侧");
+  assert.doesNotMatch(root.innerHTML, /class="taskbar"/, "仍渲染旧的独立任务栏");
+
+  // The three groups read left to right: start/search, then the dock and the
+  // windows, then the tray.
+  const start = markup.indexOf("data-launcher-entry");
+  const dock = markup.indexOf("data-dock ");
+  const tray = markup.indexOf('class="tray"');
+  assert.ok(start >= 0 && dock > start && tray > dock, "底栏分组顺序不是横向的");
+});
+
 test("任务栏区分仅固定、已打开与前台，且桌面没有全局顶栏", async () => {
   const files = windowOf(filesApp, { id: "w-files", instance: 1 });
   const notes = windowOf(notesApp, { id: "w-notes", instance: 1 });
@@ -178,7 +209,7 @@ test("任务栏区分仅固定、已打开与前台，且桌面没有全局顶�
   assert.doesNotMatch(root.innerHTML, /class="topbar"/, "桌面仍有全局顶栏");
   assert.match(
     root.innerHTML,
-    /data-app="archive" data-pinned="true" data-running="false"/,
+    /data-dock-app="archive" data-pinned="true" data-running="false"/,
     "仅固定的应用没有单独标出",
   );
   assert.match(
@@ -305,4 +336,41 @@ test("拖动标题改变位置，拖动角柄改变大小，松手后提交给�
     "缩放后的窗口大小",
   );
   assert.equal(node.style.values.get("--window-height"), "700px", "缩放没有改变节点大小");
+});
+
+// cssRules extracts the flat rule blocks of the stylesheet. The shell ships one
+// plain stylesheet, so the cascade can be checked without a browser.
+function cssRules(source) {
+  const text = source.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [];
+  const pattern = /([^{}]+)\{([^{}]*)\}/g;
+  let match = null;
+  while ((match = pattern.exec(text)) !== null) {
+    rules.push({ selector: match[1].trim(), body: match[2], index: match.index });
+  }
+  return rules;
+}
+
+test("布局样式__开始面板与底栏 dock 留在可视区域内", () => {
+  const rules = cssRules(readFileSync(new URL("../../../pkg/bff/assets/app.css", import.meta.url), "utf8"));
+
+  // The base .launcher rule centred itself with translateX(-50%). The new
+  // placement must clear that transform, or a 480px panel sits half off-screen.
+  const launcher = rules.filter((rule) => rule.selector === ".launcher").at(-1);
+  assert.ok(launcher, "没有开始面板样式");
+  assert.match(launcher.body, /inset:\s*auto auto 64px 16px/, "开始面板没有桌面式定位");
+  assert.match(launcher.body, /transform:\s*none/, "开始面板仍带旧的 translateX(-50%)");
+
+  // The dock's position and auto-hide variants set their own transforms. The
+  // bar's reset must win the cascade, so it is checked to come after them.
+  const variants = rules.filter((rule) => /^\.dock\[data-(position|autohide)/.test(rule.selector));
+  assert.ok(variants.length > 0, "没有 dock 位置或自动隐藏样式");
+  const reset = rules.find((rule) => rule.selector === ".dockbar .dockbar-center .dock[data-position]");
+  assert.ok(reset, "底栏没有针对 dock 位置变体的重置");
+  assert.match(reset.body, /position:\s*static/, "底栏 dock 没有改为静态定位");
+  assert.match(reset.body, /transform:\s*none/, "底栏 dock 没有清除位置变体的位移");
+  assert.ok(
+    reset.index > Math.max(...variants.map((rule) => rule.index)),
+    "底栏 dock 的重置位于位置变体之前，会被覆盖",
+  );
 });

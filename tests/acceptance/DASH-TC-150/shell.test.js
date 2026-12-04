@@ -238,7 +238,7 @@ test("布局不可读时呈现数据库拒绝，桌面其余表面照常渲染",
 
   assert.match(root.innerHTML, /data-surface-error="database_unavailable"/, "布局读取失败没有呈现");
   assert.ok(root.innerHTML.includes("控制面数据库不可用"), "布局读取失败没有带上原因");
-  assert.match(root.innerHTML, /data-page="desktop"/, "布局读取失败清空了页面");
+  assert.match(root.innerHTML, /data-desktop/, "布局读取失败清空了桌面");
   assert.match(root.innerHTML, /data-dock/, "布局读取失败清空了 dock");
   assert.deepEqual(layoutWrites(calls), [], "读取失败后仍写了偏好");
 });

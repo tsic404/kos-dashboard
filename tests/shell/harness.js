@@ -125,7 +125,10 @@ export function fakeElement(tag) {
     },
     closest(selector) {
       const attribute = String(selector).slice(1, -1);
-      return this.attributes.has(attribute) ? this : null;
+      for (let node = this; node; node = node.parentNode) {
+        if (node.attributes && node.attributes.has(attribute)) return node;
+      }
+      return null;
     },
     querySelector(selector) {
       if (selector === "iframe") return this.children.find((child) => child.tagName === "IFRAME") || null;

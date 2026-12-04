@@ -135,3 +135,22 @@ test("事件读取失败显示控制面拒绝而不是空面板，外观入口�
   assert.match(root.innerHTML, /data-command="tray-close"/, "读取失败后不能关闭");
   assert.match(root.innerHTML, /data-command="theme"/, "读取失败后不能切换外观");
 });
+
+test("读取未完成时关闭托盘__焦点留在入口", async () => {
+  const { app, root, document } = startShell(surfaces(desktopPage));
+  await app.start();
+
+  const opening = app.handleClick({ target: control({ "data-command": "tray", "data-tray-entry": "" }, document) });
+  assert.match(root.innerHTML, /data-tray-state="reading"/, "托盘没有进入读取中");
+
+  await app.handleClick({ target: control({ "data-command": "tray-close" }, document) });
+  const entry = root.querySelector("[data-tray-entry]");
+  assert.ok(entry, "当前渲染中没有托盘入口");
+  assert.equal(document.activeElement, entry, "关闭托盘后焦点没有回到入口");
+
+  // The in-flight read must not re-render the closed panel over the entry it
+  // just focused.
+  await opening;
+  assert.equal(root.querySelector("[data-tray-entry]"), entry, "读取完成后托盘又被渲染");
+  assert.equal(document.activeElement, entry, "读取完成后的渲染移走了焦点");
+});

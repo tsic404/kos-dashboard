@@ -168,13 +168,24 @@ export function createApp({
   const stoppedWindows = new Map();
 
   function render() {
+    // A render replaces the document, including the entry a closed panel just
+    // returned the focus to. Keep that entry focused across the replacement so
+    // a late read cannot drop the focus to BODY (DASH-C-78).
+    const focused = doc && doc.activeElement;
+    const focusSelector = !state.launcherOpen && !state.trayOpen && !state.dockMenu
+      ? triggerSelector(focused)
+      : "";
     applyAppearance();
     if (!state.session) {
       root.innerHTML = renderLogin({ error: state.error });
       return;
     }
-    state.recent = readRecent(storage, RECENT_STORE);
+    state.recent = readRecent(storage, recentStore());
     root.innerHTML = renderShell(state);
+    if (focusSelector) {
+      const entry = root.querySelector(focusSelector);
+      if (entry && typeof entry.focus === "function") entry.focus();
+    }
   }
 
   // applyAppearance puts the chosen appearance on the document, so the window
@@ -182,6 +193,14 @@ export function createApp({
   function applyAppearance() {
     const target = doc && doc.documentElement;
     if (target && typeof target.setAttribute === "function") target.setAttribute("data-theme", state.theme);
+  }
+
+  // recentStore is the browser storage key the desktop page declares for its
+  // local recent item; the shell never invents another key (KOSD-C-53).
+  function recentStore() {
+    const items = state.page && state.page.id === DESKTOP_PAGE_ID ? state.page.items : [];
+    const item = (items || []).find((entry) => entry.id === "recent");
+    return item && item.store ? item.store : RECENT_STORE;
   }
   // start resolves the session, then the surfaces and the page registry.
   // requested names the page the address asked for; a page the registry does
@@ -661,7 +680,7 @@ export function createApp({
       // the render that follows may present.
       state.surfaceError = null;
       await mountApp(app);
-      recordRecent(storage, { id: app.id, name: app.name, openedAt: new Date().toISOString() });
+      recordRecent(storage, { id: app.id, name: app.name, openedAt: new Date().toISOString() }, recentStore());
     } catch (failure) {
       if (failure && failure.status === 401) forgetSession();
       else state.surfaceError = failure;
@@ -1129,6 +1148,7 @@ export function createApp({
         ...centre,
         events: Array.isArray(centre.events) ? centre.events : [],
         stale: Boolean(item && item.stale),
+        reason: (item && item.reason) || "",
         observedAt: centre.observedAt || (item && item.observedAt) || (page && page.observedAt) || "",
       };
       state.trayError = null;
@@ -1140,7 +1160,9 @@ export function createApp({
       state.trayError = failure;
     } finally {
       state.trayLoading = false;
-      render();
+      // A closed panel owns no view: re-rendering here would replace the entry
+      // focusTrigger just put the focus back on (DASH-C-78).
+      if (state.trayOpen) render();
     }
   }
 
@@ -1270,6 +1292,10 @@ export function createApp({
   // a launch, a surface command or a shell command. It returns the promise the
   // action settles with.
   function handleClick(event) {
+    // A click lands on the element under the pointer: an icon, a glyph, or a
+    // text span inside the entry button. Resolve the entry once, so every
+    // panel remembers the node that can be found again after a render.
+    const trigger = panelEntry(event.target);
     const navigation = closest(event.target, "data-nav");
     if (navigation) {
       return navigate(navigation.getAttribute("data-nav"));
@@ -1287,7 +1313,7 @@ export function createApp({
     }
     const command = closest(event.target, "data-command");
     if (command) {
-      return runCommand(command, event.target);
+      return runCommand(command, trigger || event.target);
     }
     const windowNode = closest(event.target, "data-window");
     if (windowNode && layer) {
@@ -1301,10 +1327,10 @@ export function createApp({
       case "retry":
         return retry();
       case "launcher":
-        toggleLauncher(event.target);
+        toggleLauncher(trigger || event.target);
         return undefined;
       case "search":
-        openLauncher(event.target, { search: true });
+        openLauncher(trigger || event.target, { search: true });
         return undefined;
       case "launcher-close":
         closeLauncher();
@@ -1366,6 +1392,8 @@ export function createApp({
         return closeTray();
       case "theme":
         return setTheme(element.getAttribute("data-theme"));
+      case "desktop":
+        return navigate(DESKTOP_PAGE_ID);
       default:
         return undefined;
     }
@@ -1438,15 +1466,18 @@ export function createApp({
   // markNotificationsStale keeps the last observation and says why it may be
   // old, instead of showing the history as empty (KOSD-C-64).
   function markNotificationsStale(notice) {
-    const page = state.page;
-    if (!page || page.id !== DESKTOP_PAGE_ID) return;
     const reason = notice && notice.reason ? notice.reason : "事件流已断开";
-    state.page = {
-      ...page,
-      items: (page.items || []).map((item) =>
-        item.id === NOTIFICATIONS_ITEM ? { ...item, stale: true, reason } : item,
-      ),
-    };
+    if (state.page && state.page.id === DESKTOP_PAGE_ID) {
+      state.page = {
+        ...state.page,
+        items: (state.page.items || []).map((item) =>
+          item.id === NOTIFICATIONS_ITEM ? { ...item, stale: true, reason } : item,
+        ),
+      };
+    }
+    if (state.trayOpen && state.trayCenter) {
+      state.trayCenter = { ...state.trayCenter, stale: true, reason };
+    }
     render();
   }
 
@@ -1498,6 +1529,16 @@ export function fillPath(path, { name = "", namespace = "" } = {}) {
     });
   }
   return filled;
+}
+
+// panelEntry resolves the button that opened a panel from the node the click
+// actually hit, so a nested icon or glyph still names the entry (DASH-C-78).
+function panelEntry(node) {
+  for (const attribute of ["data-launcher-entry", "data-search-entry", "data-tray-entry"]) {
+    const entry = closest(node, attribute);
+    if (entry) return entry;
+  }
+  return null;
 }
 
 // closest resolves the nearest ancestor carrying one attribute.

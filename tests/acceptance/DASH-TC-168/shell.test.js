@@ -145,9 +145,66 @@ test("关闭未启动应用的面板后焦点回到打开面板的入口", async
 
   await app.handleClick({ target: elementWith({ "data-action": "launcher-close" }) });
 
-  assert.doesNotMatch(root.innerHTML, /class="launcher"/, "关闭后启动器仍在");
+  assert.match(root.innerHTML, /data-open="false" hidden/, "关闭后启动器仍展开");
   const entry = root.querySelector("[data-search-entry]");
   assert.ok(entry, "当前渲染中没有搜索入口");
   assert.ok(document.activeElement, "关闭面板后没有元素获得焦点");
   assert.equal(document.activeElement, entry, "关闭面板后焦点没有回到当前渲染的入口");
+});
+
+test("托盘全局搜索__关闭启动器后焦点回到托盘入口", async () => {
+  const { app, root, document } = startShell(surfaces());
+  await app.start();
+
+  await app.handleClick({ target: control({ "data-command": "tray", "data-tray-entry": "" }, document) });
+  assert.match(root.innerHTML, /data-search-entry="tray"/, "托盘没有可聚焦的全局搜索入口");
+
+  await app.handleClick({ target: control({ "data-action": "search", "data-search-entry": "tray" }, document) });
+  assert.match(root.innerHTML, /data-launcher-search/, "托盘搜索没有打开启动器");
+
+  await app.handleClick({ target: elementWith({ "data-action": "launcher-close" }) });
+  assert.match(root.innerHTML, /data-open="false" hidden/, "关闭后启动器仍展开");
+
+  const entry = root.querySelector('[data-search-entry="tray"]');
+  assert.ok(entry, "当前渲染中没有托盘搜索入口");
+  assert.ok(document.activeElement, "关闭启动器后没有元素获得焦点");
+  assert.equal(document.activeElement, entry, "关闭启动器后焦点没有回到托盘搜索入口");
+});
+
+test("入口子元素__关闭面板后焦点回到入口", async () => {
+  const { app, root, document } = startShell(surfaces());
+  await app.start();
+
+  const entries = [
+    { action: "search", marker: "data-search-entry", value: "" },
+    { action: "launcher", marker: "data-launcher-entry", value: "start" },
+  ];
+  for (const entry of entries) {
+    // A real pointer lands on the icon or span inside the button, never on the
+    // button itself. The entry marker lives on the button, one level up.
+    const button = fakeElement("button");
+    button.ownerDocument = document;
+    button.setAttribute("data-action", entry.action);
+    button.setAttribute(entry.marker, entry.value);
+    const glyph = fakeElement("span");
+    glyph.ownerDocument = document;
+    button.appendChild(glyph);
+
+    await app.handleClick({ target: glyph });
+    assert.match(root.innerHTML, /data-launcher-search/, "入口子元素没有打开启动器");
+
+    await app.handleClick({ target: elementWith({ "data-action": "launcher-close" }) });
+    assert.match(root.innerHTML, /data-open="false" hidden/, "关闭后启动器仍展开");
+
+    const selector = entry.value ? `[${entry.marker}="${entry.value}"]` : `[${entry.marker}]`;
+    const current = root.querySelector(selector);
+    assert.ok(current, "当前渲染中没有入口");
+    assert.ok(document.activeElement, "关闭面板后没有元素获得焦点");
+    assert.equal(document.activeElement, current, "点击入口子元素后焦点没有回到入口");
+
+    // A late render (a read, a stream tick) must keep the entry focused.
+    app.searchLauncher("");
+    const afterRender = root.querySelector(selector);
+    assert.equal(document.activeElement, afterRender, "无关渲染移走了入口焦点");
+  }
 });
