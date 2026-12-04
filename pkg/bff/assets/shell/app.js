@@ -1207,15 +1207,20 @@ export function createApp({
     if (entry && typeof entry.focus === "function") entry.focus();
   }
 
-  // closeOverlays closes the launcher and the dock menu.
+  // closeOverlays closes the launcher, the dock menu and the tray panel; a
+  // closed panel returns the focus to the entry that opened it (DASH-C-78,
+  // DASH-C-79).
   function closeOverlays() {
-    if (!state.launcherOpen && !state.dockMenu) return;
     if (state.launcherOpen) {
       closeLauncher();
       return;
     }
-    state.dockMenu = null;
-    render();
+    if (state.dockMenu) {
+      state.dockMenu = null;
+      render();
+      return;
+    }
+    if (state.trayOpen) closeTray();
   }
 
   // submitAction submits one action the page declares. The entry, not the
