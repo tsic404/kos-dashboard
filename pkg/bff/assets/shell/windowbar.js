@@ -18,46 +18,67 @@ const STATE_LABELS = {
   error: "错误",
 };
 
-// renderTaskbar renders the bottom taskbar (DASH-C-77): the start and search
-// entries, the account's fixed applications, the current workspace's running
-// windows with the frontmost marked, and the tray and show-desktop controls on
-// the right. A window of another workspace is absent, so switching workspaces
-// changes the bar without touching the windows themselves (DASH-C-74). mounted,
-// when given, limits the bar to the windows this page mounted: a page load
-// restores no open set. A fixed application with no window is marked fixed and
-// not running, so a reader never mistakes it for an open window.
-export function renderTaskbar(session, { mounted = null, apps = [], dock = null, trayOpen = false, desktopShown = false } = {}) {
+// renderTaskbar renders the centred bottom taskbar (DASH-C-77): the start and
+// search entries, the account's fixed and running applications, the current
+// workspace's windows with the frontmost marked, and the tray with the clock
+// and show-desktop control on the right. A window of another workspace is
+// absent, so switching workspaces changes the bar without touching the windows
+// themselves (DASH-C-74). mounted, when given, limits the bar to the windows
+// this page mounted: a page load restores no open set.
+export function renderTaskbar(
+  session,
+  { mounted = null, apps = [], dockHTML = "", trayOpen = false, desktopShown = false, now = new Date() } = {},
+) {
   const shown = mounted === null ? null : new Set(mounted);
   const names = new Map((Array.isArray(apps) ? apps : []).map((app) => [app.id, app.name]));
   const windows = taskbarOf(session).filter((window) => shown === null || shown.has(window.id));
-  const running = new Set(windows.map((window) => window.application));
-  const pinned = (dock && Array.isArray(dock.pinned) ? dock.pinned : [])
-    .filter((appId) => !running.has(appId))
-    .map(
-      (appId) =>
-        `<button type="button" class="taskbar-pinned" data-command="open" data-app="${escapeHtml(appId)}" data-pinned="true" data-running="false">${escapeHtml(names.get(appId) || appId)}</button>`,
-    )
-    .join("");
   const workspaces = renderWorkspaces(session);
   const items = windows
     .map(
       (window) => `
-    <button type="button" class="taskbar-item" data-command="window-focus" data-window="${escapeHtml(window.id)}" data-taskbar-window="${escapeHtml(window.id)}" data-app="${escapeHtml(window.application)}"
-      data-state="${escapeHtml(window.state)}" data-focused="${Boolean(window.isFocused)}" title="${escapeHtml(names.get(window.application) || window.application)}">
-      ${escapeHtml(names.get(window.application) || window.application)}${STATE_LABELS[window.state] ? ` · ${escapeHtml(STATE_LABELS[window.state])}` : ""}
+    <button type="button" class="dock-btn dock-task" data-command="window-focus" data-window="${escapeHtml(window.id)}" data-taskbar-window="${escapeHtml(window.id)}" data-app="${escapeHtml(window.application)}"
+      data-state="${escapeHtml(window.state)}" data-focused="${Boolean(window.isFocused)}" title="${escapeHtml(names.get(window.application) || window.application)}" aria-label="${escapeHtml(names.get(window.application) || window.application)}${STATE_LABELS[window.state] ? ` · ${escapeHtml(STATE_LABELS[window.state])}` : ""}">
+      <span class="dock-glyph" aria-hidden="true">${escapeHtml(firstCharacter(names.get(window.application) || window.application))}</span>
     </button>`,
     )
     .join("");
+  const clock = clockOf(now);
   return `
-<aside class="taskbar" data-taskbar data-workspace="${escapeHtml(workspaceOf(session))}" data-count="${windows.length}" data-desktop-shown="${Boolean(desktopShown)}">
-  <button type="button" class="taskbar-start" data-action="launcher" data-launcher-entry="start" aria-label="开始">开始</button>
-  <button type="button" class="taskbar-search" data-action="search" data-search-entry aria-label="搜索">搜索</button>
-  ${workspaces}
-  ${pinned}
-  <ul class="taskbar-windows">${items || `<li class="empty">暂无运行窗口</li>`}</ul>
-  <button type="button" class="taskbar-show-desktop" data-command="show-desktop" aria-pressed="${Boolean(desktopShown)}">${desktopShown ? "显示窗口" : "显示桌面"}</button>
-  <button type="button" class="taskbar-tray" data-command="tray" data-tray data-tray-entry aria-expanded="${Boolean(trayOpen)}" aria-label="托盘">托盘</button>
-</aside>`;
+<footer class="dockbar" data-dockbar data-taskbar data-workspace="${escapeHtml(workspaceOf(session))}" data-count="${windows.length}" data-desktop-shown="${Boolean(desktopShown)}">
+  <div class="dockbar-side">${workspaces}</div>
+  <nav class="dockbar-center" aria-label="开始与运行中的应用">
+    <button type="button" class="dock-btn dock-start" data-action="launcher" data-launcher-entry="start" aria-label="开始" title="开始">
+      <span class="start-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+    </button>
+    <button type="button" class="dock-btn dock-search" data-action="search" data-search-entry aria-label="搜索" title="搜索">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12.6 12.6 17 17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+    ${dockHTML}
+    <ul class="dock-tasks">${items}</ul>
+  </nav>
+  <div class="tray" aria-label="系统托盘">
+    <button type="button" class="dock-btn tray-desktop" data-command="show-desktop" aria-pressed="${Boolean(desktopShown)}" aria-label="${desktopShown ? "显示窗口" : "显示桌面"}" title="${desktopShown ? "显示窗口" : "显示桌面"}"></button>
+    <button type="button" class="tray-button" data-command="tray" data-tray-entry aria-expanded="${Boolean(trayOpen)}" aria-label="通知中心和快速设置">
+      <svg class="tray-bell" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5a5 5 0 0 0-5 5v3.1l-1.3 2.2a.8.8 0 0 0 .7 1.2h11.2a.8.8 0 0 0 .7-1.2L15 10.6V7.5a5 5 0 0 0-5-5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8.2 16a1.9 1.9 0 0 0 3.6 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      <span class="tray-clock"><span>${escapeHtml(clock.time)}</span><small>${escapeHtml(clock.date)}</small></span>
+    </button>
+  </div>
+</footer>`;
+}
+
+// clockOf renders the tray clock the prototype shows.
+function clockOf(now) {
+  const moment = now instanceof Date ? now : new Date();
+  const pad = (value) => String(value).padStart(2, "0");
+  return {
+    time: `${pad(moment.getHours())}:${pad(moment.getMinutes())}`,
+    date: `${moment.getFullYear()}/${pad(moment.getMonth() + 1)}/${pad(moment.getDate())}`,
+  };
+}
+
+function firstCharacter(value) {
+  const text = String(value ?? "").trim();
+  return text ? text.slice(0, 1) : "?";
 }
 
 // renderWorkspaces renders the session's workspaces as the taskbar's switcher;
@@ -67,7 +88,9 @@ export function renderTaskbar(session, { mounted = null, apps = [], dock = null,
 function renderWorkspaces(session) {
   const workspaces = Array.isArray(session && session.workspaces) ? session.workspaces : [];
   const current = workspaceOf(session);
-  if (workspaces.length === 0) return "";
+  // One workspace needs no switcher: the prototype's bar shows none, and the
+  // create entry lives in the tray's quick settings (DASH-C-74).
+  if (workspaces.length <= 1) return "";
   const entries = workspaces
     .map(
       (workspace) => `<button type="button" class="taskbar-workspace" data-command="workspace" data-workspace="${escapeHtml(workspace)}"${workspace === current ? ' aria-current="true"' : ""}>${escapeHtml(workspace)}</button>`,

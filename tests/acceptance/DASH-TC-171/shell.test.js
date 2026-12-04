@@ -61,6 +61,9 @@ const staleCentre = {
 function statusPage() {
   return {
     ...desktopPage,
+    id: "reports",
+    title: "报表",
+    location: "panel",
     items: [
       ...desktopPage.items.filter((item) => item.id !== "notifications"),
       {
@@ -93,12 +96,21 @@ function statusPage() {
   };
 }
 
+// statusRegistry lists the status page the shell opens for these checks.
+const statusRegistry = {
+  items: [
+    ...registry.items,
+    { id: "reports", title: "报表", location: "panel", sources: desktopPage.sources, items: [], actions: [] },
+  ],
+};
+
 // surfaces answers the reads a shell makes at start.
 function surfaces(desktop, overrides = {}) {
   return {
     "GET /api/v1/auth/session": () => reply(200, { username: "owner", role: "Owner" }),
-    "GET /api/v1/pages": () => reply(200, registry),
+    "GET /api/v1/pages": () => reply(200, statusRegistry),
     "GET /api/v1/desktop": () => reply(200, desktop),
+    "GET /api/v1/pages/reports": () => reply(200, statusPage()),
     "GET /api/v1/apps": () => reply(200, { items: [notesApp], notReady: [] }),
     "GET /api/v1/dock": () => reply(200, { ...dockView, pinned: [], applications: [notesApp.id] }),
     "GET /api/v1/launcher": () => reply(200, { ...launcherView, applications: [notesApp.id] }),
@@ -140,6 +152,7 @@ function control(attributes, document) {
 test("各状态有文字，陈旧带最近值与观测时间，未知带原因，空数据可读", async () => {
   const { app, root } = startShell(surfaces(statusPage()));
   await app.start();
+  await app.navigate("reports");
 
   assert.match(root.innerHTML, /正常（Normal）/, "正常状态只靠颜色表达");
   assert.match(root.innerHTML, /告警（Warning）/, "告警状态只靠颜色表达");
@@ -156,6 +169,7 @@ test("各状态有文字，陈旧带最近值与观测时间，未知带原因�
 test("局部读取失败保留其他可读区段，拒绝显示控制面代码而不泄露目标", async () => {
   const { app, root } = startShell(surfaces(statusPage()));
   await app.start();
+  await app.navigate("reports");
 
   // The stale notification centre is the section whose read stopped; the
   // entries and the other sections stay readable next to it.
@@ -164,12 +178,13 @@ test("局部读取失败保留其他可读区段，拒绝显示控制面代码�
   assert.match(root.innerHTML, /媒体/, "局部失败丢掉了可读条目");
 
   const refused = startShell(
-    surfaces(null, {
-      "GET /api/v1/desktop": () =>
+    surfaces(statusPage(), {
+      "GET /api/v1/pages/reports": () =>
         reply(403, { error: { code: "permission_denied", message: "没有权限读取该页面", stage: "authorize" } }),
     }),
   );
   await refused.app.start();
+  await refused.app.navigate("reports");
 
   assert.match(refused.root.innerHTML, /data-code="permission_denied"/, "拒绝码没有显示");
   assert.match(refused.root.innerHTML, /authorize/, "拒绝阶段没有显示");

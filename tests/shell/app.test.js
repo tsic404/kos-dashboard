@@ -17,6 +17,17 @@ const appstorePage = {
   items: [{ id: "catalogue", label: "可安装", source: "object", stale: false, value: [{ name: "media", version: "1.0.0" }] }],
 };
 
+// reportsPage is the native page the generic page tests open. It carries the
+// desktop projection's items and actions, which the desktop itself no longer
+// shows as cards (DASH-C-77).
+const reportsPage = { ...desktopPage, id: "reports", title: "报表", location: "panel" };
+const registryWithReports = {
+  items: [
+    ...registry.items,
+    { id: "reports", title: "报表", location: "panel", sources: desktopPage.sources, items: [], actions: desktopPage.actions },
+  ],
+};
+
 // reply builds the one response shape the client reads.
 function reply(status, body) {
   return {
@@ -106,12 +117,13 @@ function startShell({ routes, storage = memoryStorage() }) {
   return { app, root, calls, sources };
 }
 
-function routesFor({ pages = registry, session = () => reply(200, ownerSession), page = () => desktopPage } = {}) {
+function routesFor({ pages = registryWithReports, session = () => reply(200, ownerSession), page = () => desktopPage } = {}) {
   return {
     "GET /api/v1/auth/session": session,
     "GET /api/v1/pages": () => reply(200, pages),
     "GET /api/v1/desktop": () => reply(200, page()),
     "GET /api/v1/pages/appstore": () => reply(200, appstorePage),
+    "GET /api/v1/pages/reports": () => reply(200, reportsPage),
     "DELETE /api/v1/resources/DesktopEntry/media-desktop?apiVersion=desktop.kos.tsic.top/v1&namespace=default": () =>
       reply(202, { accepted: true }),
     "PUT /api/v1/preferences/kos-dashboard/read": () => reply(200, { accepted: true }),
@@ -134,11 +146,12 @@ test("会话被拒绝时显示登录表单", async () => {
 test("登录后按页面注册表渲染入口并打开桌面页", async () => {
   const { app, root, calls } = startShell({ routes: routesFor() });
   await app.start();
-  assert.match(root.innerHTML, /data-nav="desktop"/);
+  // The desktop is the current surface; the launcher lists only the other pages.
+  assert.doesNotMatch(root.innerHTML, /data-nav="desktop"/, "启动器重复列出桌面页");
   assert.match(root.innerHTML, /data-nav="appstore"/);
-  assert.match(root.innerHTML, /data-nav="desktop" aria-current="page"/);
-  assert.match(root.innerHTML, /data-page="desktop"/);
-  assert.match(root.innerHTML, /data-item="entries"/);
+  assert.match(root.innerHTML, /data-desktop/, "没有渲染桌面");
+  assert.match(root.innerHTML, /class="wallpaper"/, "桌面没有壁纸");
+  assert.match(root.innerHTML, /data-shortcut="page:appstore"/, "桌面没有应用快捷方式");
   assert.doesNotMatch(root.innerHTML, /class="topbar"/, "桌面仍有全局顶栏");
   await app.handleClick({ target: elementWith({ "data-command": "tray" }) });
   assert.match(root.innerHTML, /owner · 所有者/);
@@ -189,18 +202,25 @@ test("最近使用读浏览器存储，键取页面声明的 store", async () =>
     "desktop.recent": JSON.stringify([{ name: "不该读到" }]),
     "desk.recent.v2": JSON.stringify([{ name: "播放器", openedAt: "2026-03-01T10:00:00Z" }]),
   });
-  const { app, root } = startShell({ routes: routesFor({ page: () => declared }), storage });
+  const routes = {
+    ...routesFor({ page: () => declared }),
+    "GET /api/v1/pages/reports": () => reply(200, declared),
+  };
+  const { app, root } = startShell({ routes, storage });
   await app.start();
+  await app.navigate("reports");
   assert.match(root.innerHTML, /data-recent="播放器"/);
   assert.ok(!root.innerHTML.includes("不该读到"), "最近使用读了别的键");
 });
 
-test("事件流带来新事件后重读桌面页，读取状态来自投影", async () => {
+test("事件流带来新事件后重读投影，托盘显示最新事件与陈旧状态", async () => {
   const holder = { page: desktopPage };
   const { app, root, sources, calls } = startShell({ routes: routesFor({ page: () => holder.page }) });
   await app.start();
   assert.equal(sources.length, 1, "登录后没有订阅事件流");
   assert.equal(sources[0].url, "/api/v1/stream");
+
+  await app.handleClick({ target: elementWith({ "data-command": "tray" }) });
   assert.match(root.innerHTML, /data-event="media\.1"/);
   assert.match(root.innerHTML, /data-unread="1"/);
 
@@ -235,12 +255,19 @@ test("事件流带来新事件后重读桌面页，读取状态来自投影", as
   holder.page = refreshed;
   const before = calls.length;
   sources[0].emit("events", { observedAt: "2026-03-01T12:00:30Z", window: "1h", events: [] });
-  await waitForHtml(root, (html) => html.includes('data-event="media.3"'), "the streamed event");
-  assert.match(root.innerHTML, /data-unread="2"/);
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (calls.slice(before).some((call) => call.method === "GET" && call.path === "/api/v1/desktop")) break;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
   assert.ok(
     calls.slice(before).some((call) => call.method === "GET" && call.path === "/api/v1/desktop"),
-    "事件流到达后没有重读桌面页",
+    "事件流到达后没有重读桌面投影",
   );
+
+  await app.handleClick({ target: elementWith({ "data-command": "tray-close" }) });
+  await app.handleClick({ target: elementWith({ "data-command": "tray" }) });
+  assert.match(root.innerHTML, /data-event="media\.3"/);
+  assert.match(root.innerHTML, /data-unread="2"/);
 
   sources[0].emit("stale", { observedAt: "2026-03-01T12:01:00Z", stale: true, reason: "控制面事件读取失败" });
   assert.match(root.innerHTML, /数据已陈旧/);
@@ -272,6 +299,7 @@ test("页面动作提交声明的控制面写请求并重新读取", async () =>
 test("标记已读提交页面声明的写入体并重读", async () => {
   const { app, root, calls } = startShell({ routes: routesFor() });
   await app.start();
+  await app.navigate("reports");
   assert.match(root.innerHTML, /data-action-id="mark-notifications-read"/);
   const before = calls.length;
   await app.handleClick({ target: elementWith({ "data-action-id": "mark-notifications-read" }) });
@@ -284,8 +312,8 @@ test("标记已读提交页面声明的写入体并重读", async () => {
   });
   assert.equal(write.headers["X-CSRF-Token"], "csrf-token");
   assert.ok(
-    issued.some((call) => call.method === "GET" && call.path === "/api/v1/desktop"),
-    "标记已读后没有重读桌面页",
+    issued.some((call) => call.method === "GET" && call.path === "/api/v1/pages/reports"),
+    "标记已读后没有重读页面",
   );
 });
 
@@ -298,6 +326,7 @@ test("Member 与 Guest 看不到必然被拒的入口", async () => {
       routes: routesFor({ session: () => reply(200, { username: "member", role }) }),
     });
     await app.start();
+    await app.navigate("reports");
     assert.ok(!root.innerHTML.includes('data-action-id="remove-entry"'), `${role} 看到了移除入口`);
     assert.equal(
       root.innerHTML.includes('data-action-id="mark-notifications-read"'),
@@ -314,7 +343,7 @@ test("地址里的页面在启动时打开，未知页面回到默认路由", as
 
   const fallback = startShell({ routes: routesFor() });
   await fallback.app.start("missing-page");
-  assert.match(fallback.root.innerHTML, /data-page="desktop"/);
+  assert.match(fallback.root.innerHTML, /data-desktop/);
 });
 
 test("动作被拒绝时保留当前页面并显示拒绝原因", async () => {
@@ -323,12 +352,13 @@ test("动作被拒绝时保留当前页面并显示拒绝原因", async () => {
     reply(403, { error: { code: "permission_denied", message: "只有所有者可以删除条目", stage: "authorize" } });
   const { app, root } = startShell({ routes });
   await app.start();
+  await app.navigate("reports");
   await app.handleClick({
     target: elementWith({ "data-action-id": "remove-entry", "data-name": "media-desktop", "data-namespace": "default" }),
   });
   assert.match(root.innerHTML, /data-code="permission_denied"/);
   assert.ok(root.innerHTML.includes("只有所有者可以删除条目"));
-  assert.match(root.innerHTML, /data-page="desktop"/, "动作失败后页面被清空了");
+  assert.match(root.innerHTML, /data-page="reports"/, "动作失败后页面被清空了");
 });
 
 test("读取失败显示控制面的错误包络", async () => {
@@ -355,7 +385,7 @@ test("登录失败显示控制面的拒绝", async () => {
 
   routes["POST /api/v1/auth/login"] = () => reply(200, { ...ownerSession, csrfToken: "token" });
   await app.login("owner", "right");
-  assert.match(root.innerHTML, /data-nav="desktop"/);
+  assert.match(root.innerHTML, /data-nav="appstore"/);
 });
 
 test("深链在登录后打开请求的页面", async () => {

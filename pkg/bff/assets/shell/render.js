@@ -2,11 +2,12 @@
 // data the control-plane API answered and returns the HTML the browser shows,
 // so the rendered page can be judged without a DOM.
 
-import { escapeHtml } from "./html.js";
+import { escapeHtml, glyphOf } from "./html.js";
+import { iconURL } from "./apps.js";
 import { renderDock } from "./dock.js";
 import { renderLauncher } from "./launcher.js";
 import { renderTaskbar } from "./windowbar.js";
-import { pagesOf } from "./registry.js";
+import { DESKTOP_PAGE_ID, pagesOf } from "./registry.js";
 
 const SOURCE_LABELS = {
   object: "对象源",
@@ -119,37 +120,18 @@ export function renderLogin({ error } = {}) {
 </form>`;
 }
 
-// renderShell is the whole document: the top bar, the page registry as
-// navigation, the current page, and the desktop surfaces the shell owns — the
-// dock, the launcher and the taskbar (DASH-C-30, DASH-C-74).
+// renderShell is the desktop: the wallpaper and shortcuts, the start menu, the
+// centred taskbar with the tray, and — when a native page is open — that page's
+// surface. There is no global top bar and no side navigation (DASH-C-77,
+// ADR-046).
 export function renderShell(state) {
-  const { session, registry, pageId, page, error } = state;
-  const pages = pagesOf(registry);
-  const isListed = pages.some((entry) => entry.id === pageId);
-  // A submission belongs to the page it was started on; another page never
-  // inherits its busy state.
-  const pendingAction = state.pending && state.pending.pageId === pageId ? state.pending.actionId : "";
-  let body = "";
-  if (page) body = renderPage(page, session, pendingAction);
-  else if (!error) body = isListed ? `<p class="loading" data-state="loading">正在读取页面…</p>` : renderNoPages();
-  // A refusal keeps the page it refused to update, so the shell never drops
-  // what the browser already shows because one write failed.
-  const content =
-    (state.answer ? renderActionAnswer(state.answer) : "") + (error ? renderFailure(error) : "") + body;
-  // The surfaces are absent only when the caller renders a page alone; the app
-  // always initialises the dock, using null to say the read failed.
-  const surfaces = state.dock === undefined
+  const { pageId, page, error } = state;
+  const pages = pagesOf(state.registry);
+  const onDesktop = pageId === DESKTOP_PAGE_ID || pageId === "";
+  const content = onDesktop ? renderDesktop(state, pages) : renderPageSurface(state, pages);
+  const dockHTML = state.dock === undefined
     ? ""
-    : `${renderDock({ dock: state.dock, apps: state.apps, windows: state.windows, menu: state.dockMenu })}
-  ${renderLauncher({
-    launcher: state.launcher,
-    apps: state.apps,
-    windows: state.windows,
-    recent: state.recent,
-    query: state.launcherQuery,
-    open: state.launcherOpen,
-    refusals: state.refusals,
-  })}`;
+    : renderDock({ dock: state.dock, apps: state.apps, windows: state.windows, menu: state.dockMenu });
   // The taskbar lists the current workspace's running windows, limited to the
   // windows this page mounted: a page load restores no open set (DASH-C-74).
   const mounted = (state.windows || []).map((window) => window.id);
@@ -157,22 +139,153 @@ export function renderShell(state) {
     ? renderTaskbar(state.windowSession, {
         mounted,
         apps: state.apps,
-        dock: state.dock,
+        dockHTML,
         trayOpen: Boolean(state.trayOpen),
         desktopShown: Boolean(state.desktopShown),
+        now: new Date(),
       })
     : "";
+  const launcher = renderLauncher({
+    launcher: state.launcher,
+    apps: state.apps,
+    windows: state.windows,
+    recent: state.recent,
+    query: state.launcherQuery,
+    open: state.launcherOpen,
+    refusals: state.refusals,
+    pages,
+  });
   return `
 <div class="shell" data-route="${escapeHtml(pageId || "")}" data-theme="${state.theme === "dark" ? "dark" : "light"}" data-narrow="${Boolean(state.isNarrow)}">
-  <div class="layout">
-    ${renderNavigation(pages, pageId)}
-    <main class="page-area">${content}</main>
-  </div>
-  ${surfaces}
+  ${content}
+  ${launcher}
   ${taskbar}
   ${state.trayOpen ? renderTrayPanel(state) : ""}
   ${state.surfaceError ? renderSurfaceError(state.surfaceError) : ""}
 </div>`;
+}
+
+// renderDesktop renders the wallpaper and the account's shortcuts: the desktop
+// entries the projection answered, the native pages the registry lists and the
+// installed window applications (DASH-C-52, DASH-C-77).
+function renderDesktop(state, pages) {
+  const shortcuts = [];
+  const apps = Array.isArray(state.apps) ? state.apps : [];
+  const appsByID = new Map(apps.map((app) => [app.id, app]));
+  for (const entry of recordsOf(itemValue(state.page, "entries"))) {
+    if (!entry || typeof entry.application !== "string") continue;
+    shortcuts.push({
+      kind: "app",
+      id: entry.application,
+      name: entry.displayName || entry.application,
+      available: entry.isAvailable !== false,
+      reason: entry.reason || "应用不可用",
+      icon: iconURL(appsByID.get(entry.application)),
+    });
+  }
+  for (const page of pages) {
+    if (page.id === DESKTOP_PAGE_ID) continue;
+    shortcuts.push({ kind: "page", id: page.id, name: page.title || page.id, available: true, icon: "" });
+  }
+  for (const app of apps) {
+    if (shortcuts.some((shortcut) => shortcut.kind === "app" && shortcut.id === app.id)) continue;
+    shortcuts.push({ kind: "app", id: app.id, name: app.name || app.id, available: true, icon: iconURL(app) });
+  }
+  const tiles = shortcuts.map(renderShortcut).join("");
+  return `
+<main class="desktop-surface" data-desktop>
+  ${renderWallpaper()}
+  <section class="desktop-shortcuts" aria-label="桌面快捷方式">
+    <h1 class="sr-only">KOS 桌面</h1>
+    <div class="desktop-icons">${tiles || `<p class="empty">${EMPTY}</p>`}</div>
+  </section>
+  <div class="brand-stamp" aria-hidden="true"><b>KOS ORBIT</b><span>KOS 桌面</span></div>
+  ${state.error ? `<div class="desktop-error">${renderFailure(state.error)}</div>` : ""}
+</main>`;
+}
+
+// renderShortcut renders one desktop tile. A page opens its native surface; a
+// window application opens or focuses its window.
+function renderShortcut(shortcut) {
+  const action = shortcut.kind === "page"
+    ? `data-nav="${escapeHtml(shortcut.id)}"`
+    : `data-open-app="${escapeHtml(shortcut.id)}"`;
+  const blocked = shortcut.available
+    ? ""
+    : ` disabled data-unavailable="true" title="${escapeHtml(shortcut.reason)}"`;
+  const reason = shortcut.available
+    ? ""
+    : `<span class="shortcut-reason">${escapeHtml(shortcut.reason)}</span>`;
+  const tile = shortcut.icon
+    ? `<img class="app-icon" src="${escapeHtml(shortcut.icon)}" alt="" loading="lazy">`
+    : `<span class="app-icon app-icon-text tone-${toneOf(shortcut.id)}" aria-hidden="true">${glyphOf(shortcut.id, firstCharacter(shortcut.name))}</span>`;
+  return `<button type="button" class="desktop-app" data-shortcut="${shortcut.kind}:${escapeHtml(shortcut.id)}" ${action}${blocked}>
+    ${tile}
+    <span class="shortcut-label">${escapeHtml(shortcut.name)}</span>
+    ${reason}
+  </button>`;
+}
+
+// renderWallpaper renders the decorative desktop background. The ribbons are
+// inline vector shapes, not an external image.
+function renderWallpaper() {
+  return `<div class="wallpaper" aria-hidden="true">
+  <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+    <defs>
+      <linearGradient id="kos-ribbon-a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7f9ef0"/><stop offset="1" stop-color="#3c63d8"/></linearGradient>
+      <linearGradient id="kos-ribbon-b" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#b9ccff"/><stop offset="1" stop-color="#5f83ea"/></linearGradient>
+      <linearGradient id="kos-ribbon-c" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#2f4fb6"/><stop offset="1" stop-color="#8fb0ff"/></linearGradient>
+    </defs>
+    <path d="M-120 760 C 260 470, 560 430, 860 560 S 1300 820, 1560 560 L 1560 980 L -120 980 Z" fill="url(#kos-ribbon-a)" opacity="0.9"/>
+    <path d="M-100 560 C 280 320, 620 340, 920 500 S 1340 700, 1540 470 L 1540 640 C 1300 840, 960 680, 700 580 S 220 520, -100 700 Z" fill="url(#kos-ribbon-b)" opacity="0.6"/>
+    <path d="M140 900 C 440 630, 760 580, 1080 680 S 1420 840, 1540 740 L 1540 980 L 140 980 Z" fill="url(#kos-ribbon-c)" opacity="0.75"/>
+    <path d="M240 0 C 560 190, 900 150, 1440 300 L 1440 0 Z" fill="url(#kos-ribbon-b)" opacity="0.35"/>
+  </svg>
+</div>`;
+}
+
+// renderPageSurface renders one native page in its own surface above the
+// desktop. It is the terminal's host boundary as much as the task manager's
+// page: the shell renders the projection, never an iframe (DASH-C-52).
+function renderPageSurface(state, pages) {
+  const { pageId, page, session, error } = state;
+  const isListed = pages.some((entry) => entry.id === pageId);
+  const pendingAction = state.pending && state.pending.pageId === pageId ? state.pending.actionId : "";
+  let body = "";
+  if (page) body = renderPage(page, session, pendingAction);
+  else if (!error) body = isListed ? `<p class="loading" data-state="loading">正在读取页面…</p>` : renderNoPages();
+  const content =
+    (state.answer ? renderActionAnswer(state.answer) : "") + (error ? renderFailure(error) : "") + body;
+  const listed = pages.find((entry) => entry.id === pageId);
+  const title = page ? page.title : listed ? listed.title : "页面";
+  return `
+<main class="page-surface" data-page-surface data-route="${escapeHtml(pageId || "")}">
+  <header class="page-surface-bar">
+    <button type="button" class="dock-btn surface-home" data-command="desktop" aria-label="返回桌面">桌面</button>
+    <span class="page-surface-title">${escapeHtml(title)}</span>
+  </header>
+  <div class="page-area">${content}</div>
+</main>`;
+}
+
+// itemValue reads one display item's value out of a page projection.
+function itemValue(page, id) {
+  const items = page && Array.isArray(page.items) ? page.items : [];
+  const item = items.find((entry) => entry && entry.id === id);
+  return item ? item.value : null;
+}
+
+// toneOf picks one of the palette tones from an identity, so a shortcut never
+// needs a stored colour.
+function toneOf(value) {
+  let hash = 0;
+  for (const character of String(value)) hash = (hash * 31 + character.codePointAt(0)) % 6;
+  return hash;
+}
+
+function firstCharacter(value) {
+  const text = String(value ?? "").trim();
+  return text ? text.slice(0, 1) : "?";
 }
 
 // renderTrayPanel renders the system tray's panel (DASH-C-77, DASH-C-79): the
@@ -196,6 +309,11 @@ function renderTrayPanel(state) {
     <button type="button" data-command="theme" data-theme="dark" aria-pressed="${theme === "dark"}">深色</button>
     <span class="current-theme" data-current-theme="${theme}">当前：${theme === "dark" ? "深色" : "浅色"}</span>
   </section>
+  <section class="quick-settings" data-quick-settings>
+    <p class="tray-title">快速设置</p>
+    <button type="button" data-action="search" data-search-entry="tray">全局搜索</button>
+    <button type="button" data-command="workspace-create">新建工作区</button>
+  </section>
   ${renderTrayEvents(state)}
   <button type="button" data-action="logout">退出</button>
 </aside>`;
@@ -215,6 +333,10 @@ function renderTrayEvents(state) {
   const observed = centre && centre.observedAt
     ? `<span class="observed">观测于 ${escapeHtml(formatTime(centre.observedAt))}</span>`
     : "";
+  const unread = centre && typeof centre.unread === "number"
+    ? `<p class="notifications-summary" data-unread="${centre.unread}">${centre.unread > 0 ? `未读 ${centre.unread}` : "全部已读"}</p>`
+    : "";
+  const reason = centre && centre.reason ? `<p class="reason">${escapeHtml(centre.reason)}</p>` : "";
   if (events.length === 0) {
     return `<p class="tray-state empty" data-tray-state="empty">没有可见的近期事件 ${observed}</p>`;
   }
@@ -228,7 +350,7 @@ function renderTrayEvents(state) {
       </li>`,
     )
     .join("");
-  return `<ul class="events" data-tray-state="events">${rows}</ul>${centre.stale ? renderStaleMark() : ""}${observed}`;
+  return `${unread}<ul class="events" data-tray-state="events">${rows}</ul>${centre.stale ? renderStaleMark() : ""}${reason}${observed}`;
 }
 
 // eventTypeLabel names the event severity in words, so a reader tells normal
@@ -250,32 +372,6 @@ function renderSurfaceError(failure) {
   const code = failure && failure.code ? failure.code : "internal";
   const message = failure && failure.message ? failure.message : "桌面状态读取失败";
   return `<p class="surface-error" data-surface-error="${escapeHtml(code)}">${escapeHtml(message)}</p>`;
-}
-
-// renderNavigation renders one entry per page the registry lists, grouped by
-// the location the page declares.
-function renderNavigation(pages, pageId) {
-  const groups = new Map();
-  for (const page of pages) {
-    const key = page.location || "panel";
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(page);
-  }
-  const sections = [...groups.entries()]
-    .map(
-      ([location, entries]) => `
-    <section class="nav-group" data-location="${escapeHtml(location)}">
-      <p class="nav-title">${escapeHtml(locationLabel(location))}</p>
-      ${entries
-        .map(
-          (page) =>
-            `<a class="nav-entry" href="#/${escapeHtml(page.id)}" data-nav="${escapeHtml(page.id)}"${page.id === pageId ? ' aria-current="page"' : ""}>${escapeHtml(page.title)}</a>`,
-        )
-        .join("")}
-    </section>`,
-    )
-    .join("");
-  return `<nav class="nav" aria-label="页面">${sections}</nav>`;
 }
 
 function renderNoPages() {

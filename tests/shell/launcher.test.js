@@ -26,11 +26,10 @@ test("launcher 只列出清单里的应用，名称与图标取清单", () => {
   assert.match(html, /src="https:\/\/files\.apps\.example\.test\/assets\/icon\.svg"/);
 });
 
-test("launcher 关闭时不渲染", () => {
-  assert.equal(
-    renderLauncher({ launcher: launcherView, apps, windows: [], recent: [], query: "", open: false, refusals: [] }),
-    "",
-  );
+test("launcher 关闭时隐藏在文档里", () => {
+  const html = renderLauncher({ launcher: launcherView, apps, windows: [], recent: [], query: "", open: false, refusals: [] });
+  assert.match(html, /data-open="false"/);
+  assert.match(html, /\bhidden\b/);
 });
 
 test("搜索按名称与标识过滤，无结果给出空状态", () => {
