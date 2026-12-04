@@ -9,6 +9,14 @@
   --warning: #8a5a00;
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -85,29 +93,20 @@ button:hover {
 
 /* Shell */
 
+/* The desktop has no global top bar: navigation lives in the bottom taskbar
+   and the tray panel (DASH-C-77). */
 .shell {
   min-height: 100vh;
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: 1fr;
 }
 
-.topbar {
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-  padding: 0.6rem 1rem;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
+.shell[data-theme="light"] {
+  color-scheme: light;
 }
 
-.topbar .brand {
-  font-weight: 600;
-}
-
-.topbar .account {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 0.875rem;
+.shell[data-theme="dark"] {
+  color-scheme: dark;
 }
 
 .layout {
@@ -723,6 +722,23 @@ button[disabled] {
   display: none;
 }
 
+
+/* A window the narrow layout or show-desktop does not present keeps its frame
+   and its page state (DASH-C-80). */
+.window[data-hidden="true"] {
+  display: none;
+}
+
+/* The resize handle sits on the bottom-right corner of a normal window. */
+.window-resize {
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline-end: 0;
+  width: 0.9rem;
+  height: 0.9rem;
+  cursor: nwse-resize;
+}
+
 .window[data-state="maximized"],
 .window[data-state="fullscreen"] {
   inset: 0;
@@ -865,4 +881,105 @@ button[disabled] {
   padding: 0.2rem 0.5rem;
   font-size: 0.75rem;
   border-radius: 0.4rem;
+}
+
+/* Start, search, fixed applications and the tray controls share the bar with
+   the running windows (DASH-C-77). */
+.taskbar-start,
+.taskbar-search,
+.taskbar-pinned,
+.taskbar-show-desktop,
+.taskbar-tray {
+  padding: 0.25rem 0.6rem;
+  font-size: 0.8rem;
+  border-radius: 0.4rem;
+}
+
+.taskbar-pinned[data-running="false"] {
+  opacity: 0.8;
+}
+
+.taskbar-show-desktop {
+  margin-inline-start: auto;
+}
+
+.taskbar-tray[aria-expanded="true"] {
+  font-weight: 600;
+  background: color-mix(in srgb, CanvasText 10%, transparent);
+}
+
+/* The tray panel opens above the tray and stays reachable when the event read
+   fails (DASH-C-79). */
+.tray-panel {
+  position: fixed;
+  z-index: 50;
+  inset-block-end: 3.4rem;
+  inset-inline-end: 0.6rem;
+  width: min(24rem, calc(100vw - 1.2rem));
+  max-height: min(28rem, calc(100vh - 4rem));
+  overflow-y: auto;
+  padding: 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  background: Canvas;
+  box-shadow: 0 1rem 3rem rgb(0 0 0 / 30%);
+}
+
+.tray-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.tray-header h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.tray-panel .account {
+  margin: 0.5rem 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.appearance {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding-block: 0.5rem;
+  border-block: 1px solid var(--border);
+}
+
+.tray-title {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.current-theme {
+  margin-inline-start: auto;
+  font-size: 0.8rem;
+}
+
+.tray-panel .events {
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.tray-panel .events li {
+  display: grid;
+  gap: 0.1rem;
+  padding: 0.4rem 0;
+  border-block-end: 1px solid var(--border);
+  font-size: 0.8rem;
+}
+
+.tray-state {
+  margin: 0.5rem 0;
+  font-size: 0.85rem;
+  color: var(--muted);
 }

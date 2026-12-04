@@ -112,6 +112,19 @@ func Start(t *testing.T, upstream *url.URL, contributions ...apphost.Contributio
 // an open answer carries the signed frame address the shell mounts (KOSD-C-73).
 func StartWithAssets(t *testing.T, upstream *url.URL, assets apphost.AssetStore, contributions ...apphost.Contribution) *Front {
 	t.Helper()
+	return start(t, upstream, assets, Username, Password, contributions...)
+}
+
+// StartAs is Start with another account, so a case reads the front as the
+// Guest or the member an acceptance criterion names.
+func StartAs(t *testing.T, upstream *url.URL, username, password string, contributions ...apphost.Contribution) *Front {
+	t.Helper()
+	return start(t, upstream, nil, username, password, contributions...)
+}
+
+// start serves the front and signs one account in through it.
+func start(t *testing.T, upstream *url.URL, assets apphost.AssetStore, username, password string, contributions ...apphost.Contribution) *Front {
+	t.Helper()
 	clock := NewClock()
 	front := httptest.NewUnstartedServer(http.NotFoundHandler())
 	server, err := bff.New(bff.Config{
@@ -130,9 +143,9 @@ func StartWithAssets(t *testing.T, upstream *url.URL, assets apphost.AssetStore,
 
 	result := &Front{Server: front, Clock: clock, t: t}
 	answer := result.Call(http.MethodPost, "/api/v1/auth/login",
-		strings.NewReader(`{"username":"`+Username+`","password":"`+Password+`"}`))
+		strings.NewReader(`{"username":"`+username+`","password":"`+password+`"}`))
 	if answer.Status != http.StatusOK {
-		t.Fatalf("login through the front = %d %v", answer.Status, answer.Body)
+		t.Fatalf("login %s through the front = %d %v", username, answer.Status, answer.Body)
 	}
 	cookies := http.Header{}
 	pairs := make([]string, 0, 2)

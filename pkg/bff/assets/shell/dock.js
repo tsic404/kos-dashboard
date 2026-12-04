@@ -16,7 +16,7 @@ export function renderDock({ dock, apps, windows, menu }) {
   if (!dock) {
     return `
 <aside class="dock" data-dock data-state="unavailable">
-  <button type="button" class="launcher-toggle" data-action="launcher" aria-label="应用列表" title="应用列表">应用</button>
+  <button type="button" class="launcher-toggle" data-action="launcher" data-launcher-entry="dock" aria-label="应用列表" title="应用列表">应用</button>
   <p class="empty dock-empty">dock 布局不可用</p>
 </aside>`;
   }
@@ -30,7 +30,7 @@ export function renderDock({ dock, apps, windows, menu }) {
     .join("");
   return `
 <aside class="dock" data-dock data-position="${escapeHtml(dock.position)}" data-autohide="${Boolean(dock.autoHide)}" aria-label="dock">
-  <button type="button" class="launcher-toggle" data-action="launcher" aria-label="应用列表" title="应用列表">应用</button>
+  <button type="button" class="launcher-toggle" data-action="launcher" data-launcher-entry="dock" aria-label="应用列表" title="应用列表">应用</button>
   ${items ? `<ul class="dock-apps">${items}</ul>` : `<p class="empty dock-empty">暂无应用</p>`}
   ${menu ? renderDockMenu(menu, { dock, apps, counts }) : ""}
 </aside>`;

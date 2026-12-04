@@ -38,6 +38,10 @@ const APPS_PATH = "/api/v1/apps";
 // visible only in an answer (DASH-C-74).
 const WATCH_MS = 10000;
 
+// NARROW_WIDTH is where the browser can no longer show two windows with their
+// titles and main actions side by side (DASH-C-80).
+const NARROW_WIDTH = 960;
+
 // createApp wires the shell to one root element. Every dependency is injected
 // so the behaviour can be exercised without a browser; the window layer is
 // absent when there is no document to mount frames into.
@@ -78,6 +82,10 @@ export function createApp({
             void crashWindow(windowId, reason);
           },
         }),
+        window: hostWindow,
+        onBounds: (windowId, bounds) => {
+          void applyBounds(windowId, bounds);
+        },
       })
     : null;
   const state = {
@@ -101,7 +109,39 @@ export function createApp({
     surfaceError: null,
     pending: null,
     answer: null,
+    // The tray's panel, its last read of the notification centre and the
+    // appearance the browser shows (DASH-C-79, DASH-C-81).
+    trayOpen: false,
+    trayCenter: null,
+    trayError: null,
+    trayLoading: false,
+    theme: "light",
+    // isNarrow is the browser's own layout decision: when two windows cannot
+    // show side by side, only the front window is presented (DASH-C-80).
+    isNarrow: isNarrowViewport(),
+    desktopShown: false,
   };
+  // desktopHidden names the windows the show-desktop command tucked away, so
+  // the second command restores exactly those and never a window that was
+  // already minimized on its own (DASH-C-77).
+  let desktopHidden = new Set();
+  // overlayTriggerSelector names the control that opened the launcher or the
+  // tray. The re-render replaces the nodes, so closing re-resolves the entry
+  // from the current document instead of focusing the detached node
+  // (DASH-C-78, DASH-C-79).
+  let overlayTriggerSelector = "";
+  // The browser's own width decides the presentation; a resize never writes a
+  // preference (DASH-C-80, DASH-C-27).
+  if (hostWindow && typeof hostWindow.addEventListener === "function") {
+    hostWindow.addEventListener("resize", () => {
+      const narrow = isNarrowViewport();
+      if (narrow === state.isNarrow) return;
+      state.isNarrow = narrow;
+      if (!state.session) return;
+      syncWindows();
+      render();
+    });
+  }
   let closeStream = null;
   let isReadingSurfaces = false;
   let watch = null;
@@ -128,6 +168,7 @@ export function createApp({
   const stoppedWindows = new Map();
 
   function render() {
+    applyAppearance();
     if (!state.session) {
       root.innerHTML = renderLogin({ error: state.error });
       return;
@@ -136,6 +177,12 @@ export function createApp({
     root.innerHTML = renderShell(state);
   }
 
+  // applyAppearance puts the chosen appearance on the document, so the window
+  // layer outside the shell's root follows the same scheme (DASH-C-81).
+  function applyAppearance() {
+    const target = doc && doc.documentElement;
+    if (target && typeof target.setAttribute === "function") target.setAttribute("data-theme", state.theme);
+  }
   // start resolves the session, then the surfaces and the page registry.
   // requested names the page the address asked for; a page the registry does
   // not list falls back to the default route.
@@ -281,6 +328,13 @@ export function createApp({
     state.surfaceError = null;
     state.pending = null;
     state.answer = null;
+    state.trayOpen = false;
+    state.trayCenter = null;
+    state.trayError = null;
+    state.trayLoading = false;
+    state.desktopShown = false;
+    desktopHidden = new Set();
+    overlayTriggerSelector = "";
   }
 
   // loadSurfaces reads the installed applications, both layouts and the
@@ -406,10 +460,21 @@ export function createApp({
   // nodes against it. A window the front no longer holds is gone, and every
   // other takes the state, geometry and focus the front answered. A window this
   // page saw stop is shown in its error state even while the front still lists it
-  // as running (DASH-C-74).
+  // as running (DASH-C-74). The presentation is the browser's own: the narrow
+  // layout presents one front window and show-desktop hides the windows it
+  // tucked away, without either fact entering the session or the preference
+  // (DASH-C-80, DASH-C-27).
   function syncWindows() {
     state.windowSession = withStoppedWindows(windows.current());
-    state.windows = layer ? layer.sync(state.windowSession) : windowSet(state.windowSession);
+    const live = windowSet(state.windowSession);
+    const presentation = new Map();
+    for (const window of live) {
+      let hidden = false;
+      if (state.desktopShown && desktopHidden.has(window.id)) hidden = true;
+      else if (state.isNarrow && window.state !== "minimized" && !window.isFocused) hidden = true;
+      if (hidden) presentation.set(window.id, true);
+    }
+    state.windows = layer ? layer.sync(state.windowSession, presentation) : live;
     return state.windows;
   }
 
@@ -905,6 +970,35 @@ export function createApp({
     };
   }
 
+  // isNarrowViewport is the browser's own width judgement: below the point two
+  // windows cannot show their titles and main actions side by side, only one
+  // window is presented (DASH-C-80).
+  function isNarrowViewport() {
+    const width = Number(hostWindow && hostWindow.innerWidth) || 0;
+    return width > 0 && width < NARROW_WIDTH;
+  }
+
+  // applyBounds commits one drag or resize to the window session and persists
+  // the session's layout projection, so the browser stores the account's
+  // arrangement and never a browser-only geometry (DASH-C-27, DASH-C-77).
+  async function applyBounds(windowId, bounds) {
+    try {
+      await windows.setBounds(windowId, bounds);
+    } catch (failure) {
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      state.surfaceError = failure;
+      render();
+      return;
+    }
+    syncWindows();
+    await persistLayout();
+    render();
+  }
+
   // setPinned stores one application in the dock layout. The layout belongs to
   // the account, so the write goes through the preference domain (DASH-C-27).
   function setPinned(appId, isPinned) {
@@ -969,10 +1063,135 @@ export function createApp({
     }
   }
 
+  // openLauncher opens the start menu; search opens the same list with the
+  // search input focused. The control that opened it is remembered, so closing
+  // returns the focus there (DASH-C-78).
+  function openLauncher(trigger, { search = false } = {}) {
+    state.launcherOpen = true;
+    state.launcherQuery = "";
+    rememberTrigger(trigger);
+    render();
+    if (!search || typeof root.querySelector !== "function") return;
+    const input = root.querySelector("[data-launcher-search]");
+    if (input && typeof input.focus === "function") input.focus();
+  }
+
+  function toggleLauncher(trigger) {
+    if (state.launcherOpen) closeLauncher();
+    else openLauncher(trigger);
+  }
+
+  function closeLauncher() {
+    state.launcherOpen = false;
+    render();
+    focusTrigger();
+  }
+
+  // toggleDesktop hides the visible windows and, on the next use, restores
+  // exactly those; a window already minimized on its own stays minimized
+  // (DASH-C-77).
+  function toggleDesktop() {
+    if (!state.desktopShown) {
+      state.desktopShown = true;
+      desktopHidden = new Set(
+        state.windows
+          .filter((window) => window.state !== "minimized" && window.state !== "error")
+          .map((window) => window.id),
+      );
+    } else {
+      state.desktopShown = false;
+      desktopHidden = new Set();
+    }
+    syncWindows();
+    render();
+  }
+
+  // openTray opens the notification centre. It reads the desktop projection so
+  // the panel lists only the events this account may see; a failed read is
+  // shown as a refusal with its code, never as an empty panel, and the close
+  // entry stays reachable (DASH-C-79).
+  async function openTray(trigger) {
+    if (state.trayOpen) {
+      closeTray();
+      return;
+    }
+    state.trayOpen = true;
+    state.trayLoading = true;
+    state.trayError = null;
+    state.trayCenter = null;
+    rememberTrigger(trigger);
+    render();
+    try {
+      const page = await api.get("/api/v1/desktop");
+      const item = (page.items || []).find((entry) => entry.id === NOTIFICATIONS_ITEM);
+      const centre = item && item.value && typeof item.value === "object" ? item.value : {};
+      state.trayCenter = {
+        ...centre,
+        events: Array.isArray(centre.events) ? centre.events : [],
+        stale: Boolean(item && item.stale),
+        observedAt: centre.observedAt || (item && item.observedAt) || (page && page.observedAt) || "",
+      };
+      state.trayError = null;
+    } catch (failure) {
+      if (failure && failure.status === 401) {
+        forgetSession();
+        return;
+      }
+      state.trayError = failure;
+    } finally {
+      state.trayLoading = false;
+      render();
+    }
+  }
+
+  function closeTray() {
+    state.trayOpen = false;
+    render();
+    focusTrigger();
+  }
+
+  // setTheme switches the desktop's appearance without touching the session or
+  // any cluster object (DASH-C-81).
+  function setTheme(theme) {
+    state.theme = theme === "dark" ? "dark" : "light";
+    render();
+  }
+
+  // rememberTrigger keeps the stable selector of the control that opened one
+  // panel; its node does not survive the render (DASH-C-78, DASH-C-79).
+  function rememberTrigger(trigger) {
+    const selector = triggerSelector(trigger);
+    if (selector) overlayTriggerSelector = selector;
+  }
+
+  // triggerSelector names one entry by the marker it carries, so the entry can
+  // be found again after the shell replaced the document.
+  function triggerSelector(element) {
+    if (!element || typeof element.getAttribute !== "function") return "";
+    for (const marker of ["data-launcher-entry", "data-search-entry", "data-tray-entry"]) {
+      const value = element.getAttribute(marker);
+      if (value !== null) return value ? `[${marker}="${value}"]` : `[${marker}]`;
+    }
+    return "";
+  }
+
+  // focusTrigger returns the focus to the entry that opened the panel, as it is
+  // rendered now — not to the node the click happened on, which the render
+  // already replaced (DASH-C-78, DASH-C-79).
+  function focusTrigger() {
+    if (!overlayTriggerSelector) return;
+    if (!root || typeof root.querySelector !== "function") return;
+    const entry = root.querySelector(overlayTriggerSelector);
+    if (entry && typeof entry.focus === "function") entry.focus();
+  }
+
   // closeOverlays closes the launcher and the dock menu.
   function closeOverlays() {
     if (!state.launcherOpen && !state.dockMenu) return;
-    state.launcherOpen = false;
+    if (state.launcherOpen) {
+      closeLauncher();
+      return;
+    }
     state.dockMenu = null;
     render();
   }
@@ -1068,7 +1287,7 @@ export function createApp({
     }
     const command = closest(event.target, "data-command");
     if (command) {
-      return runCommand(command);
+      return runCommand(command, event.target);
     }
     const windowNode = closest(event.target, "data-window");
     if (windowNode && layer) {
@@ -1082,22 +1301,23 @@ export function createApp({
       case "retry":
         return retry();
       case "launcher":
-        state.launcherOpen = !state.launcherOpen;
-        state.launcherQuery = "";
-        render();
+        toggleLauncher(event.target);
+        return undefined;
+      case "search":
+        openLauncher(event.target, { search: true });
         return undefined;
       case "launcher-close":
-        state.launcherOpen = false;
-        render();
+        closeLauncher();
         return undefined;
       default:
         return undefined;
     }
   }
 
-  // runCommand runs one dock or launcher command. Every command maps either to
-  // the preference domain or to a window operation (DASH-C-27, DASH-C-30).
-  function runCommand(element) {
+  // runCommand runs one dock, taskbar or launcher command. Every command maps
+  // either to the preference domain, a window operation or a shell surface
+  // (DASH-C-27, DASH-C-30, DASH-C-77).
+  function runCommand(element, trigger = null) {
     const name = element.getAttribute("data-command");
     const appId = element.getAttribute("data-app");
     switch (name) {
@@ -1138,6 +1358,14 @@ export function createApp({
         return switchWorkspace(element.getAttribute("data-workspace"));
       case "workspace-create":
         return createWorkspace();
+      case "show-desktop":
+        return toggleDesktop();
+      case "tray":
+        return openTray(trigger);
+      case "tray-close":
+        return closeTray();
+      case "theme":
+        return setTheme(element.getAttribute("data-theme"));
       default:
         return undefined;
     }
