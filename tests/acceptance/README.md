@@ -33,7 +33,14 @@
 | `DASH-TC-169/` | DASH-AC-77 / DASH-TC-169 事件来源与空结果 | 本仓 |
 | `DASH-TC-170/` | DASH-AC-78 / DASH-TC-170 窗口降级不丢工作内容 | 本仓 |
 | `DASH-TC-171/` | DASH-AC-79 / DASH-TC-171 外观切换与非颜色提示 | 本仓 |
+| `KOSD-TC-143/` | KOSD-AC-68 / KOSD-TC-143 升级后的版本化地址 | 本仓 |
+| `KOSD-TC-144/` | KOSD-AC-68 / KOSD-TC-144 签名不符不加载 | 本仓 |
+| `KOSD-TC-151/` | KOSD-AC-71 / KOSD-TC-151 origin 隔离与凭据边界 | 本仓 |
+| `KOSD-TC-152/` | KOSD-AC-71 / KOSD-TC-152 postMessage 来源校验 | 本仓 |
+| `KOSD-TC-154/` | KOSD-AC-71 / KOSD-TC-154 权限确认、撤销与审计 | 本仓 |
+| `KOSD-TC-160/` | KOSD-AC-71 / KOSD-TC-160 共享 origin 与凭据的负向用例 | 本仓 |
 | `KOSD-TC-175/` | KOSD-AC-71 / KOSD-TC-175 postMessage 的实例校验 | 本仓 |
+| `KOSD-TC-178/` | KOSD-AC-68 / KOSD-TC-178 子资源凭据的越界、过期、篡改与缺失 | 本仓 |
 
 `DASH-TC-148`、`DASH-TC-149`、`DASH-TC-150` 与 `DASH-TC-161` 的 Go 部分覆盖后端半边：布局偏好域经控制面偏好 API 读写、会话身份取自控制面、BFF 只代理不复制业务规则、50 条与 64 KiB 上限、旧版本迁移与高版本拒绝、视口 clamp 与显示器回退不回写、数据库不可用时偏好不可读写而集群调和不受影响，以及打开集合/z-order/焦点/最小化不进入对象与偏好。浏览器部分覆盖前端半边：外壳按自己的视口与显示器集合读取适配后的布局、把窗口会话的 `layout` 投影写回偏好（固定项经 `pinned` 会话路由）、按控制面信封呈现超限、版本冲突与数据库不可用的拒绝原因，并断言读取到的 clamp/回退值不回写。
 
@@ -50,6 +57,8 @@
 同一目录下的 `shell.test.js` 是用例的浏览器侧部分：它加载外壳模块，用假浏览器与假控制面回答驱动 dock、launcher、iframe 挂载与 `ready` 握手。`go test ./tests/...` 跑 Go 部分，`make js-test` 跑浏览器部分。
 
 `KOSD-TC-175/` 是例外：Go 部分起真实的前端进程（控制面来自 `harness`，应用资产与帧地址由 `front.StartWithAssets` 签发），再用 `node --test` 在同一用例里加载外壳模块、把前端地址与会话注入浏览器侧。两侧驱动同一个前端，断言读的是它自己的窗口会话与实例状态，没有桩应答；判定窗口的时钟由用例通过前端的时间推进端点移动，不靠真实等待。
+
+`KOSD-TC-143`、`KOSD-TC-144`、`KOSD-TC-151`、`KOSD-TC-152`、`KOSD-TC-154`、`KOSD-TC-160` 与 `KOSD-TC-178` 的 Go 部分共用 `tests/acceptance/appwindow`：它启动 kosd 装配包的控制面、登录 Owner、组合部署实际提供的窗口令牌路由，再经 `front.StartWithOptions`（`front.StartWithAssets` 的可选项形式）驱动真实前端。143 断言升级前后两个版本化地址各自返回自己的内容、旧窗口继续运行 v1、卸载后两个地址都不可读；144 断言签名不符、摘要不符、缺签名与过期地址都不加载且不降级，其他应用照常；151 断言 iframe origin 与控制台不同、frame-ancestors 只列控制台、沙箱不含顶层导航、控制台 Cookie 不是应用凭据且控制台读取在应用 origin 上未认证；152 断言异源、缺 nonce、通配来源、未知消息与异实例都不产生令牌或状态变化，正确来源只交付一次令牌；154 断言未确认时调用失败、确认后成功并写审计、撤销后同一窗口立即失败、未声明权限的应用不可用；160 断言控制台同源入口被拒绝、应用 origin 与控制台不同、控制台 Cookie 为 host-only 且不能读取凭据；178 断言另一摘要、另一应用、过期、篡改与缺失的子资源凭据都被拒绝，有效凭据与其余资源照常。各目录的 `shell.test.js` 补浏览器侧：错误窗口、父文档读取与顶层导航、`postMessage` 的 `event.origin` 判定。
 
 ## 执行
 

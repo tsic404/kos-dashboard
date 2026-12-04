@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsic404/kosd/pkg/controlplane"
+
 	"github.com/tsic404/kos-dashboard/pkg/apphost"
 	"github.com/tsic404/kos-dashboard/pkg/bff"
 )
@@ -101,38 +103,77 @@ func Stub(t *testing.T) *url.URL {
 	return base
 }
 
+// Options carries what a case chooses for the running front that the front
+// cannot derive from the control plane. Zero values keep the defaults Start
+// uses: no assets, the contributions handed to Start, no audit trail and the
+// front's own listening address as the console origin.
+type Options struct {
+	// Assets holds the UI assets this process serves.
+	Assets apphost.AssetStore
+	// Source replaces the contributions handed to Start, so a case can change
+	// the installed applications while one front keeps running.
+	Source apphost.Source
+	// Auditor records the capability grants, revocations and uses the app host
+	// writes (KOSD-C-14).
+	Auditor controlplane.Auditor
+	// ConsoleOrigin is the origin the console is served from; empty uses the
+	// front's own listening address.
+	ConsoleOrigin string
+	// SealKey seals the session cookie and the asset credentials. Two fronts in
+	// one case share it, so a credential from one is judged by the binding it
+	// names rather than by a different key; empty keeps the random key.
+	SealKey []byte
+}
+
 // Start serves the front over the control plane with the installed
 // applications and signs the owner in through it.
 func Start(t *testing.T, upstream *url.URL, contributions ...apphost.Contribution) *Front {
 	t.Helper()
-	return StartWithAssets(t, upstream, nil, contributions...)
+	return StartWithOptions(t, upstream, Options{}, contributions...)
 }
 
 // StartWithAssets is Start with the application assets this process serves, so
 // an open answer carries the signed frame address the shell mounts (KOSD-C-73).
 func StartWithAssets(t *testing.T, upstream *url.URL, assets apphost.AssetStore, contributions ...apphost.Contribution) *Front {
 	t.Helper()
-	return start(t, upstream, assets, Username, Password, contributions...)
+	return StartWithOptions(t, upstream, Options{Assets: assets}, contributions...)
+}
+
+// StartWithOptions is Start with the pieces the case supplies: the asset store,
+// a live application source, the audit trail and the console origin.
+func StartWithOptions(t *testing.T, upstream *url.URL, options Options, contributions ...apphost.Contribution) *Front {
+	t.Helper()
+	return start(t, upstream, options, Username, Password, contributions...)
 }
 
 // StartAs is Start with another account, so a case reads the front as the
 // Guest or the member an acceptance criterion names.
 func StartAs(t *testing.T, upstream *url.URL, username, password string, contributions ...apphost.Contribution) *Front {
 	t.Helper()
-	return start(t, upstream, nil, username, password, contributions...)
+	return start(t, upstream, Options{}, username, password, contributions...)
 }
 
 // start serves the front and signs one account in through it.
-func start(t *testing.T, upstream *url.URL, assets apphost.AssetStore, username, password string, contributions ...apphost.Contribution) *Front {
+func start(t *testing.T, upstream *url.URL, options Options, username, password string, contributions ...apphost.Contribution) *Front {
 	t.Helper()
 	clock := NewClock()
 	front := httptest.NewUnstartedServer(http.NotFoundHandler())
+	source := options.Source
+	if source == nil {
+		source = apphost.MemorySource(contributions)
+	}
+	consoleOrigin := options.ConsoleOrigin
+	if consoleOrigin == "" {
+		consoleOrigin = "http://" + front.Listener.Addr().String()
+	}
 	server, err := bff.New(bff.Config{
 		Upstream:      upstream,
-		Apps:          apphost.MemorySource(contributions),
+		Apps:          source,
 		Now:           clock.Now,
-		ConsoleOrigin: "http://" + front.Listener.Addr().String(),
-		AssetFiles:    assets,
+		ConsoleOrigin: consoleOrigin,
+		AssetFiles:    options.Assets,
+		Auditor:       options.Auditor,
+		SealKey:       options.SealKey,
 	})
 	if err != nil {
 		t.Fatalf("build the browser front: %v", err)
