@@ -154,23 +154,94 @@ export function renderShell(state) {
   // windows this page mounted: a page load restores no open set (DASH-C-74).
   const mounted = (state.windows || []).map((window) => window.id);
   const taskbar = state.windowSession
-    ? renderTaskbar(state.windowSession, { mounted, apps: state.apps })
+    ? renderTaskbar(state.windowSession, {
+        mounted,
+        apps: state.apps,
+        dock: state.dock,
+        trayOpen: Boolean(state.trayOpen),
+        desktopShown: Boolean(state.desktopShown),
+      })
     : "";
   return `
-<div class="shell" data-route="${escapeHtml(pageId || "")}">
-  <header class="topbar">
-    <span class="brand">KOS 桌面</span>
-    <span class="account" data-username="${escapeHtml(session.username)}" data-role="${escapeHtml(session.role)}">${escapeHtml(session.username)} · ${escapeHtml(roleLabel(session.role))}</span>
-    <button type="button" data-action="logout">退出</button>
-  </header>
+<div class="shell" data-route="${escapeHtml(pageId || "")}" data-theme="${state.theme === "dark" ? "dark" : "light"}" data-narrow="${Boolean(state.isNarrow)}">
   <div class="layout">
     ${renderNavigation(pages, pageId)}
     <main class="page-area">${content}</main>
   </div>
   ${surfaces}
   ${taskbar}
+  ${state.trayOpen ? renderTrayPanel(state) : ""}
   ${state.surfaceError ? renderSurfaceError(state.surfaceError) : ""}
 </div>`;
+}
+
+// renderTrayPanel renders the system tray's panel (DASH-C-77, DASH-C-79): the
+// notification centre's recent events, the desktop appearance entry, the
+// session identity and the way out. The panel fails independently of the
+// desktop: an unreadable event source still leaves the close entry and the
+// appearance switch reachable.
+function renderTrayPanel(state) {
+  const session = state.session || { username: "", role: "" };
+  const theme = state.theme === "dark" ? "dark" : "light";
+  return `
+<aside class="tray-panel" data-tray-panel>
+  <header class="tray-header">
+    <h2>通知中心</h2>
+    <button type="button" data-command="tray-close">关闭</button>
+  </header>
+  <p class="account" data-username="${escapeHtml(session.username)}" data-role="${escapeHtml(session.role)}">${escapeHtml(session.username)} · ${escapeHtml(roleLabel(session.role))}</p>
+  <section class="appearance" data-appearance>
+    <p class="tray-title">桌面外观</p>
+    <button type="button" data-command="theme" data-theme="light" aria-pressed="${theme === "light"}">浅色</button>
+    <button type="button" data-command="theme" data-theme="dark" aria-pressed="${theme === "dark"}">深色</button>
+    <span class="current-theme" data-current-theme="${theme}">当前：${theme === "dark" ? "深色" : "浅色"}</span>
+  </section>
+  ${renderTrayEvents(state)}
+  <button type="button" data-action="logout">退出</button>
+</aside>`;
+}
+
+// renderTrayEvents renders the notification centre from the desktop read the
+// tray made: only the events the control plane listed for this account, with
+// their source and time. A successful empty read and a failed read are told
+// apart (DASH-AC-77, DASH-C-79); a stale read keeps the last observation.
+function renderTrayEvents(state) {
+  if (state.trayError) return renderFailure(state.trayError);
+  if (state.trayLoading) {
+    return `<p class="tray-state" data-tray-state="reading">正在读取近期事件…</p>`;
+  }
+  const centre = state.trayCenter && typeof state.trayCenter === "object" ? state.trayCenter : null;
+  const events = centre && Array.isArray(centre.events) ? centre.events : [];
+  const observed = centre && centre.observedAt
+    ? `<span class="observed">观测于 ${escapeHtml(formatTime(centre.observedAt))}</span>`
+    : "";
+  if (events.length === 0) {
+    return `<p class="tray-state empty" data-tray-state="empty">没有可见的近期事件 ${observed}</p>`;
+  }
+  const rows = events
+    .map(
+      (event) => `<li data-event="${escapeHtml(event.name)}" data-type="${escapeHtml(event.type)}">
+        <span class="event-type" data-status="${escapeHtml(event.type === "Warning" ? "warning" : "normal")}">${escapeHtml(eventTypeLabel(event.type))}</span>
+        <span class="event-reason">${escapeHtml(event.reason)}</span>
+        <span class="event-object">${escapeHtml(objectLabel(event.involvedObject))}</span>
+        <time>${escapeHtml(formatTime(event.lastSeen))}</time>
+      </li>`,
+    )
+    .join("");
+  return `<ul class="events" data-tray-state="events">${rows}</ul>${centre.stale ? renderStaleMark() : ""}${observed}`;
+}
+
+// eventTypeLabel names the event severity in words, so a reader tells normal
+// from warning without relying on colour (DASH-C-81).
+function eventTypeLabel(type) {
+  switch (type) {
+    case "Normal":
+      return "正常（Normal）";
+    case "Warning":
+      return "告警（Warning）";
+    default:
+      return `未知（${type || "无类型"}）`;
+  }
 }
 
 // renderSurfaceError says why the dock or launcher could not read the account
@@ -381,6 +452,9 @@ function renderItemValue(item, access) {
     case "notifications":
       return renderNotifications(item, access);
     default:
+      if ((item.value === null || item.value === undefined) && item.reason) {
+        return `<p class="unknown" data-unknown="true">未知：${escapeHtml(item.reason)}</p>`;
+      }
       return renderValue(item.value);
   }
 }
@@ -466,7 +540,7 @@ function renderNotifications(item, access) {
     .map(
       (event) => `<li data-event="${escapeHtml(event.name)}" data-type="${escapeHtml(event.type)}"${typeof event.read === "boolean" ? ` data-read="${event.read}"` : ""}>
         <span class="read-state" data-read="${event.read === true}">${typeof event.read === "boolean" ? (event.read ? "已读" : "未读") : ""}</span>
-        <span class="event-type">${escapeHtml(event.type)}</span>
+        <span class="event-type" data-status="${escapeHtml(event.type === "Warning" ? "warning" : "normal")}">${escapeHtml(eventTypeLabel(event.type))}</span>
         <span class="event-reason">${escapeHtml(event.reason)}</span>
         <span class="event-message">${escapeHtml(event.message)}</span>
         <span class="event-object">${escapeHtml(objectLabel(event.involvedObject))}</span>

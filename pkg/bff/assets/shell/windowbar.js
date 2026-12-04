@@ -18,21 +18,27 @@ const STATE_LABELS = {
   error: "错误",
 };
 
-// renderTaskbar renders the current workspace's running windows and the
-// workspace switcher. A window of another workspace is absent, so switching
-// workspaces changes the bar without touching the windows themselves
-// (DASH-C-74). mounted, when given, limits the bar to the windows this page
-// mounted: a page load restores no open set, so a window a previous page left
-// in the session is not presented as running. The label is the application's
-// declared name when the shell has it.
-export function renderTaskbar(session, { mounted = null, apps = [] } = {}) {
+// renderTaskbar renders the bottom taskbar (DASH-C-77): the start and search
+// entries, the account's fixed applications, the current workspace's running
+// windows with the frontmost marked, and the tray and show-desktop controls on
+// the right. A window of another workspace is absent, so switching workspaces
+// changes the bar without touching the windows themselves (DASH-C-74). mounted,
+// when given, limits the bar to the windows this page mounted: a page load
+// restores no open set. A fixed application with no window is marked fixed and
+// not running, so a reader never mistakes it for an open window.
+export function renderTaskbar(session, { mounted = null, apps = [], dock = null, trayOpen = false, desktopShown = false } = {}) {
   const shown = mounted === null ? null : new Set(mounted);
   const names = new Map((Array.isArray(apps) ? apps : []).map((app) => [app.id, app.name]));
   const windows = taskbarOf(session).filter((window) => shown === null || shown.has(window.id));
+  const running = new Set(windows.map((window) => window.application));
+  const pinned = (dock && Array.isArray(dock.pinned) ? dock.pinned : [])
+    .filter((appId) => !running.has(appId))
+    .map(
+      (appId) =>
+        `<button type="button" class="taskbar-pinned" data-command="open" data-app="${escapeHtml(appId)}" data-pinned="true" data-running="false">${escapeHtml(names.get(appId) || appId)}</button>`,
+    )
+    .join("");
   const workspaces = renderWorkspaces(session);
-  if (windows.length === 0) {
-    return `<aside class="taskbar" data-taskbar data-workspace="${escapeHtml(workspaceOf(session))}" data-count="0">${workspaces}<p class="empty">暂无运行窗口</p></aside>`;
-  }
   const items = windows
     .map(
       (window) => `
@@ -43,9 +49,14 @@ export function renderTaskbar(session, { mounted = null, apps = [] } = {}) {
     )
     .join("");
   return `
-<aside class="taskbar" data-taskbar data-workspace="${escapeHtml(workspaceOf(session))}" data-count="${windows.length}">
+<aside class="taskbar" data-taskbar data-workspace="${escapeHtml(workspaceOf(session))}" data-count="${windows.length}" data-desktop-shown="${Boolean(desktopShown)}">
+  <button type="button" class="taskbar-start" data-action="launcher" data-launcher-entry="start" aria-label="开始">开始</button>
+  <button type="button" class="taskbar-search" data-action="search" data-search-entry aria-label="搜索">搜索</button>
   ${workspaces}
-  <ul class="taskbar-windows">${items}</ul>
+  ${pinned}
+  <ul class="taskbar-windows">${items || `<li class="empty">暂无运行窗口</li>`}</ul>
+  <button type="button" class="taskbar-show-desktop" data-command="show-desktop" aria-pressed="${Boolean(desktopShown)}">${desktopShown ? "显示窗口" : "显示桌面"}</button>
+  <button type="button" class="taskbar-tray" data-command="tray" data-tray data-tray-entry aria-expanded="${Boolean(trayOpen)}" aria-label="托盘">托盘</button>
 </aside>`;
 }
 

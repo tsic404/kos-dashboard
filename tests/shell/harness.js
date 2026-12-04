@@ -95,6 +95,9 @@ export function fakeElement(tag) {
     attributes: new Map(),
     children: [],
     messages: [],
+    listeners: new Map(),
+    isFocused: false,
+    ownerDocument: null,
     style: {
       values: new Map(),
       setProperty(name, value) {
@@ -120,10 +123,25 @@ export function fakeElement(tag) {
       child.parentNode = null;
       return child;
     },
+    closest(selector) {
+      const attribute = String(selector).slice(1, -1);
+      return this.attributes.has(attribute) ? this : null;
+    },
     querySelector(selector) {
       if (selector === "iframe") return this.children.find((child) => child.tagName === "IFRAME") || null;
       return null;
     },
+  };
+  element.addEventListener = (name, handler) => {
+    if (!element.listeners.has(name)) element.listeners.set(name, []);
+    element.listeners.get(name).push(handler);
+  };
+  element.dispatch = (name, event = {}) => {
+    for (const handler of element.listeners.get(name) || []) handler(event);
+  };
+  element.focus = () => {
+    element.isFocused = true;
+    if (element.ownerDocument) element.ownerDocument.activeElement = element;
   };
   return element;
 }
@@ -131,9 +149,11 @@ export function fakeElement(tag) {
 // fakeDocument creates the elements the host asks for. An iframe carries a
 // contentWindow that records the messages posted into it.
 export function fakeDocument() {
-  return {
+  const document = {
+    activeElement: null,
     createElement(tag) {
       const element = fakeElement(tag);
+      element.ownerDocument = document;
       if (element.tagName === "IFRAME") {
         element.contentWindow = {
           postMessage(payload, targetOrigin) {
@@ -141,6 +161,41 @@ export function fakeDocument() {
           },
         };
       }
+      return element;
+    },
+  };
+  return document;
+}
+
+// fakeRoot is the shell's root with the one query the focus rules use. A render
+// replaces the document, so a node resolved before a render is never the node a
+// later query returns; the returned node carries the document, so focus() lands
+// on the same activeElement the browser would update.
+export function fakeRoot(document = null) {
+  let html = "";
+  let cache = new Map();
+  return {
+    get innerHTML() {
+      return html;
+    },
+    set innerHTML(value) {
+      html = String(value);
+      cache = new Map();
+    },
+    querySelector(selector) {
+      if (cache.has(selector)) return cache.get(selector);
+      const match = /^\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]$/.exec(String(selector));
+      if (!match) return null;
+      const [, name, value] = match;
+      const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const pattern = value === undefined
+        ? new RegExp(`(?:^|\\s)${escapedName}(?=[\\s>=])`)
+        : new RegExp(`(?:^|\\s)${escapedName}="${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`);
+      if (!pattern.test(html)) return null;
+      const element = fakeElement("button");
+      element.ownerDocument = document;
+      element.setAttribute(name, value ?? "");
+      cache.set(selector, element);
       return element;
     },
   };
@@ -164,8 +219,15 @@ export function fakeWindow({ innerWidth = 1440, innerHeight = 900 } = {}) {
       if (!listeners.has(name)) listeners.set(name, []);
       listeners.get(name).push(handler);
     },
+    dispatch(name, event = {}) {
+      for (const handler of listeners.get(name) || []) handler(event);
+    },
+    resize(width) {
+      this.innerWidth = width;
+      this.dispatch("resize", {});
+    },
     message(event) {
-      for (const handler of listeners.get("message") || []) handler(event);
+      this.dispatch("message", event);
     },
   };
 }

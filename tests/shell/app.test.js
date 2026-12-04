@@ -139,6 +139,8 @@ test("登录后按页面注册表渲染入口并打开桌面页", async () => {
   assert.match(root.innerHTML, /data-nav="desktop" aria-current="page"/);
   assert.match(root.innerHTML, /data-page="desktop"/);
   assert.match(root.innerHTML, /data-item="entries"/);
+  assert.doesNotMatch(root.innerHTML, /class="topbar"/, "桌面仍有全局顶栏");
+  await app.handleClick({ target: elementWith({ "data-command": "tray" }) });
   assert.match(root.innerHTML, /owner · 所有者/);
   assert.ok(
     calls.some((call) => call.path === "/api/v1/desktop"),
