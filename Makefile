@@ -1,15 +1,15 @@
-# Local entry points for the desktop front. CI runs `lint`, `test` and
-# `acceptance`, one step per target.
+# Local entry points for the desktop front. CI runs `lint`, `test`,
+# `acceptance` and `package`, one step per target.
 #
 # The browser shell is plain ES modules with no build step, so its entry points
 # are a syntax check and the Node test runner; both are part of `lint` and
-# `test`.
-#
-# Nothing here pushes or publishes: the repository is the delivery.
+# `test`. `package` is the build entry: the only way an installable artifact is
+# produced. Nothing here pushes or publishes: the repository is the delivery.
 
 SHELL := /bin/sh
 GO ?= go
 JS ?= node
+ARTIFACT_DIR ?= dist
 ENVTEST_K8S_VERSION ?= 1.37.0
 ENVTEST_ASSETS ?= $(CURDIR)/bin/envtest
 # The release publishes one sha512 sidecar per archive; hosts without coreutils
@@ -23,12 +23,17 @@ ENVTEST_STAMP := $(ENVTEST_ASSETS)/.version
 # the post-unpack check read this same list, so a partial unpack stays unusable.
 ENVTEST_BINARIES := kube-apiserver etcd
 
-.PHONY: all build verify fmt-check vet js-check js-test lint test acceptance acceptance-window-layout envtest-version envtest-assets clean
+.PHONY: all build verify fmt-check vet js-check js-test lint test acceptance acceptance-window-layout package envtest-version envtest-assets clean
 
 all: verify test
 
 build:
 	$(GO) build ./...
+
+# package writes the extension package, its digest sidecar and the system
+# component object that installs it (KOSD-C-17).
+package:
+	$(GO) run ./cmd/package -output $(ARTIFACT_DIR)
 
 verify: fmt-check vet
 
@@ -100,4 +105,4 @@ envtest-assets:
 	printf '%s\n' "$(ENVTEST_K8S_VERSION)" > "$(ENVTEST_STAMP)"
 
 clean:
-	rm -rf bin
+	rm -rf bin $(ARTIFACT_DIR)

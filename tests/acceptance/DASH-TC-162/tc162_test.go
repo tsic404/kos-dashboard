@@ -31,6 +31,7 @@ import (
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/pages"
+	"github.com/tsic404/kosd/pkg/panel"
 	"github.com/tsic404/kosd/pkg/write"
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 
@@ -57,6 +58,10 @@ const (
 // reportGVR is the class the page action writes.
 var reportGVR = schema.GroupVersionResource{Group: reportGroup, Version: reportVersion, Resource: reportPlural}
 
+// reference names one page item the way the panel routes it to a product
+// reader: the extension identifier, a slash, then the item's own key (KOSD-C-53).
+func reference(item string) string { return extensionID + "/" + item }
+
 // declaration is the extension the case installs: one object class, one
 // writable page that declares an action, and one read-only page that names all
 // seven source types of KOSD-C-53.
@@ -76,7 +81,7 @@ func declaration() extension.Declaration {
 					RequiredRole: string(write.RoleMember),
 					Items: []extension.PageItem{{
 						ID: "reports", Label: "报表", Source: extension.PageSourceObject,
-						Reference: reportKind, Action: actionCreate,
+						Reference: reference("reports"), Action: actionCreate,
 					}},
 					Actions: []extension.Action{{
 						ID: actionCreate, Method: http.MethodPost,
@@ -87,13 +92,13 @@ func declaration() extension.Declaration {
 					ID: readOnlyID, Title: "只读报表", Location: "panel",
 					ReadOnly: true, ReadOnlyReason: "报表只读展示",
 					Items: []extension.PageItem{
-						{ID: "object", Label: "对象", Source: extension.PageSourceObject, Reference: reportKind},
-						{ID: "computed", Label: "汇总", Source: extension.PageSourceComputed, Reference: "report-count"},
-						{ID: "metric", Label: "指标", Source: extension.PageSourceMetric, Reference: "report-cpu"},
-						{ID: "probe", Label: "探测", Source: extension.PageSourceProbe, Reference: "report-probe"},
-						{ID: "read", Label: "日志", Source: extension.PageSourceRead, Reference: "report-logs"},
+						{ID: "object", Label: "对象", Source: extension.PageSourceObject, Reference: reference("object")},
+						{ID: "computed", Label: "汇总", Source: extension.PageSourceComputed, Reference: reference("computed")},
+						{ID: "metric", Label: "指标", Source: extension.PageSourceMetric, Reference: reference("metric")},
+						{ID: "probe", Label: "探测", Source: extension.PageSourceProbe, Reference: reference("probe")},
+						{ID: "read", Label: "日志", Source: extension.PageSourceRead, Reference: reference("read")},
 						{ID: "local", Label: "本机", Source: extension.PageSourceLocal, Store: "reports.view"},
-						{ID: "database", Label: "数据库", Source: extension.PageSourceDatabase, Reference: "report-records"},
+						{ID: "database", Label: "数据库", Source: extension.PageSourceDatabase, Reference: reference("database")},
 					},
 				},
 			},
@@ -134,7 +139,7 @@ type readings struct {
 
 // Read implements pages.Readings.
 func (r readings) Read(ctx context.Context, _ identity.Session, item extension.PageItem) (pages.Reading, *controlplane.Error) {
-	if item.Reference == reportKind {
+	if item.Reference == reference("reports") {
 		list, err := r.cluster.Dynamic.Resource(reportGVR).Namespace(harness.Namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return pages.Reading{}, &controlplane.Error{
@@ -243,11 +248,15 @@ func TestTC162PageRendersItsDeclarationAndSubmitsItsAction(t *testing.T) {
 		t.Fatalf("component = %+v (found %v), want Ready with no contribution problem", result, found)
 	}
 
-	shell := cluster.StartShell(t, func(config *pages.Config) {
+	shell := cluster.StartShell(t, func(config *panel.Config) {
 		// The reader observes at request time, so the page shell stamps and
-		// judges freshness against the same clock.
+		// judges freshness against the same clock. It is registered under the
+		// product identifier the page items are routed by (KOSD-C-53).
 		config.Now = time.Now
-		config.Readings = readings{cluster: cluster, now: time.Now}
+		config.Products = []panel.Product{{
+			Identifier: extensionID,
+			Readings:   readings{cluster: cluster, now: time.Now},
+		}}
 	})
 	shell.Use(installation)
 	owner := shell.SignInOwner(t, ownerName, ownerPassword)

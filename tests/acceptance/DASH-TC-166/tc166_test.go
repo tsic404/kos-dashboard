@@ -25,6 +25,7 @@ import (
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/pages"
+	"github.com/tsic404/kosd/pkg/panel"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -46,6 +47,10 @@ const (
 	appID = "notes"
 )
 
+// reference names one page item the way the panel routes it to a product
+// reader: the extension identifier, a slash, then the item's own key (KOSD-C-53).
+func reference(extensionID, item string) string { return extensionID + "/" + item }
+
 // terminalPage is what the console extension declares: a native page with the
 // three source types DASH-C-52 assigns the terminal (target object, session
 // state read, audit database) and the one connect action.
@@ -55,11 +60,11 @@ func terminalPage() extension.Page {
 		RequiredRole: string(write.RoleMember),
 		Items: []extension.PageItem{
 			{ID: "target", Label: "目标", Source: extension.PageSourceObject,
-				Reference: "Node", Reason: "目标清单由控制面按权限过滤"},
+				Reference: reference(terminalExtension, "target"), Reason: "目标清单由控制面按权限过滤"},
 			{ID: "session", Label: "连接状态", Source: extension.PageSourceRead,
-				Reference: "terminal-session", Reason: "会话状态在读取时取自控制面"},
+				Reference: reference(terminalExtension, "session"), Reason: "会话状态在读取时取自控制面"},
 			{ID: "audit", Label: "审计", Source: extension.PageSourceDatabase,
-				Reference: "terminal-audit", Reason: "审计记录只读"},
+				Reference: reference(terminalExtension, "audit"), Reason: "审计记录只读"},
 		},
 		// The connect action admits every role the page admits: a Member and
 		// the global Owner both reach it (C-59).
@@ -90,7 +95,7 @@ func otherDeclaration() extension.Declaration {
 			RequiredRole: string(write.RoleMember),
 			Items: []extension.PageItem{{
 				ID: "reports", Label: "报表", Source: extension.PageSourceRead,
-				Reference: "report-count", Reason: "报表只读",
+				Reference: reference(otherExtension, "reports"), Reason: "报表只读",
 			}},
 		}}},
 		Permissions: []extension.Permission{{
@@ -108,11 +113,11 @@ type readings struct{}
 func (readings) Read(_ context.Context, _ identity.Session, item extension.PageItem) (pages.Reading, *controlplane.Error) {
 	var value map[string]any
 	switch item.Reference {
-	case "Node":
+	case reference(terminalExtension, "target"):
 		value = map[string]any{"kind": "Node", "name": "node-1"}
-	case "terminal-session":
+	case reference(terminalExtension, "session"):
 		value = map[string]any{"session": "term-1", "identity": "root@node", "state": "connected"}
-	case "terminal-audit":
+	case reference(terminalExtension, "audit"):
 		value = map[string]any{"records": 2, "first": "term-1"}
 	default:
 		value = map[string]any{"reference": item.Reference}
@@ -161,9 +166,13 @@ type renderedPage struct {
 
 // TestTC166TerminalHostBoundary is the case DASH-TC-166 describes.
 func TestTC166TerminalHostBoundary(t *testing.T) {
-	world := scaffold.Start(t, func(config *pages.Config) {
+	world := scaffold.Start(t, func(config *panel.Config) {
 		config.Now = time.Now
-		config.Readings = readings{}
+		reader := readings{}
+		config.Products = []panel.Product{
+			{Identifier: terminalExtension, Readings: reader},
+			{Identifier: otherExtension, Readings: reader},
+		}
 	})
 	// The terminal ships in one component; the report page ships in another, so
 	// disabling the terminal is judged against a surface it must not disturb.

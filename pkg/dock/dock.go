@@ -22,6 +22,10 @@ const (
 	Identifier = "kos-dashboard"
 	// Version is the package version this declaration belongs to.
 	Version = "1.0.0"
+	// FrameworkVersion is the framework API range the package targets. The
+	// declaration names its reference's class (C-98), which the framework
+	// serves from 1.1 on.
+	FrameworkVersion = ">=1.1 <2.0"
 	// APIGroup is the extension's own API group; it is never the kernel group
 	// (C-19).
 	APIGroup = "desktop.kos.tsic.top"
@@ -102,17 +106,20 @@ func notificationReadPath() string {
 // page and the preference domains the page writes.
 func Declaration() extension.Declaration {
 	return extension.Declaration{
-		Identifier: Identifier,
-		Version:    Version,
-		APIGroup:   APIGroup,
+		Identifier:       Identifier,
+		Version:          Version,
+		FrameworkVersion: FrameworkVersion,
+		APIGroup:         APIGroup,
 		Contributions: extension.Contributions{
 			ObjectClasses: []extension.ObjectClass{{
 				Group: APIGroup, Kind: EntryKind, Resource: EntryResource,
 				Versions: []string{EntryVersion}, Namespaced: true,
 				// The entry names its application as a declarative reference
-				// (C-19), so the kernel blocks deleting that application while
-				// the entry exists and lists the referencing entries.
-				References: []string{ApplicationRefPath},
+				// (C-19, C-98), so the kernel blocks deleting that application
+				// while the entry exists and lists the referencing entries.
+				References: []extension.Reference{{
+					Path: ApplicationRefPath, Group: api.Group, Kind: ApplicationKind,
+				}},
 			}},
 			Controllers: []extension.Controller{{
 				// The lifecycle controller writes this package's class alone

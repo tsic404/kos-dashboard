@@ -68,6 +68,26 @@ KOS_DASHBOARD_SESSION_KEY=$(head -c 32 /dev/urandom | base64 | tr -d '\n=') \
 `KOS_DASHBOARD_SESSION_KEY` 是会话 Cookie 的封装密钥（32 字节，无填充 base64；资产地址签名和同摘要子资源授权凭据共用它）。未设置时进程生成随机密钥，
 重启即结束全部会话。
 
+## 发行制品与部署
+
+项目以扩展包发布，与第三方扩展使用同一个包结构和安装通道（KOSD-C-17）。声明来自
+`pkg/dock`，包由 kos-sdk 打包；桌面页的取值来自本进程的 BFF 投影，所以包本身不带 UI 资产。
+
+```sh
+make package   # 写出 dist/kos-dashboard-<version>.tar.gz、.digest 与 SystemComponent 清单
+```
+
+发行按以下顺序应用（部署清单在 `deploy/kos-dashboard.yaml`，镜像由 `Dockerfile` 构建）：
+
+1. 把 `dist/kos-dashboard-<version>.tar.gz` 放到控制面所在节点的 `/var/lib/kosd/packages`。
+2. `kubectl apply -f deploy/kos-dashboard.yaml`，BFF 与服务就绪。
+3. `kubectl apply -f dist/kos-dashboard-systemcomponent.yaml`，控制面装载声明，注册
+   `DesktopEntry` 对象类与桌面页。
+
+卸载删除该 SystemComponent：桌面表面随声明消失，其余表面不受影响。重新应用同一个清单即
+重装，摘要不变的包重复装载是幂等的。会话密钥不随清单下发；没有 `KOS_DASHBOARD_SESSION_KEY`
+时进程每次重启生成新密钥，已登录会话随之结束。
+
 ## API 面
 
 | 路由 | 语义 |

@@ -27,8 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/tsic404/kosd/pkg/extension"
-	"github.com/tsic404/kosd/pkg/notification"
-	"github.com/tsic404/kosd/pkg/pages"
+	"github.com/tsic404/kosd/pkg/panel"
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 
 	"github.com/tsic404/kos-dashboard/pkg/dock"
@@ -62,7 +61,7 @@ type World struct {
 // control plane and signs one Owner in. configure wires the page readers before
 // the control plane starts; a case that only reads the desktop aggregate needs
 // none.
-func Start(t *testing.T, configure ...func(*pages.Config)) *World {
+func Start(t *testing.T, configure ...func(*panel.Config)) *World {
 	t.Helper()
 	cluster := harness.Start(t)
 	cluster.InstallCRD(t, dock.APIGroup, dock.EntryVersion, dock.EntryKind, dock.EntryResource, true)
@@ -170,14 +169,40 @@ func CreateApplication(t *testing.T, cluster *harness.Cluster, name, owner strin
 	cluster.Create(t, &unstructured.Unstructured{Object: body})
 }
 
-// DeliveryClass installs the notification package and its delivery-record
-// class, so the case can seed an external delivery record the desktop panel
-// must never list (NOTIFY-C-3, NOTIFY-C-7).
+// The delivery-record class the desktop panel must never list. The fixture
+// declares the class itself instead of importing the notification product, so
+// the desktop's acceptance stays on the surface it owns (NOTIFY-C-3).
+const (
+	deliveryGroup    = "notification.kos.tsic.top"
+	deliveryVersion  = "v1"
+	deliveryKind     = "DeliveryRecord"
+	deliveryResource = "deliveryrecords"
+	deliveryPhase    = "Delivered"
+)
+
+// DeliveryClass installs a component declaring the delivery-record class, so
+// the case can seed an external delivery record the desktop panel must never
+// list (NOTIFY-C-3, NOTIFY-C-7).
 func DeliveryClass(t *testing.T, world *World) {
 	t.Helper()
-	world.Cluster.InstallCRD(t, notification.APIGroup, notification.ObjectVersion,
-		notification.Kind, notification.Resource, true)
-	world.Install(t, "notification", notification.Declaration())
+	world.Cluster.InstallCRD(t, deliveryGroup, deliveryVersion,
+		deliveryKind, deliveryResource, true)
+	world.Install(t, "notification", deliveryDeclaration())
+}
+
+// deliveryDeclaration is the smallest package that serves the delivery-record
+// class: one object class and nothing the desktop reads (KOSD-C-19).
+func deliveryDeclaration() extension.Declaration {
+	return extension.Declaration{
+		Identifier: "kos-notification",
+		Version:    "1.0.0",
+		Contributions: extension.Contributions{
+			ObjectClasses: []extension.ObjectClass{{
+				Group: deliveryGroup, Kind: deliveryKind, Resource: deliveryResource,
+				Versions: []string{deliveryVersion}, Namespaced: true,
+			}},
+		},
+	}
 }
 
 // CreateDeliveryRecord writes one external delivery record: the record of the
@@ -185,16 +210,16 @@ func DeliveryClass(t *testing.T, world *World) {
 func CreateDeliveryRecord(t *testing.T, cluster *harness.Cluster, name, subject string) {
 	t.Helper()
 	records := cluster.Dynamic.Resource(schema.GroupVersionResource{
-		Group: notification.APIGroup, Version: notification.ObjectVersion, Resource: notification.Resource,
+		Group: deliveryGroup, Version: deliveryVersion, Resource: deliveryResource,
 	}).Namespace(harness.Namespace)
 	object := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": notification.APIGroup + "/" + notification.ObjectVersion,
-		"kind":       notification.Kind,
+		"apiVersion": deliveryGroup + "/" + deliveryVersion,
+		"kind":       deliveryKind,
 		"metadata":   map[string]any{"name": name, "namespace": harness.Namespace},
 		"spec": map[string]any{
 			"event": subject, "channel": "email", "subscription": "daily",
 		},
-		"status": map[string]any{"phase": notification.PhaseDelivered},
+		"status": map[string]any{"phase": deliveryPhase},
 	}}
 	if _, err := records.Create(t.Context(), object, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create delivery record %s: %v", name, err)

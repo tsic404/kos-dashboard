@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"testing"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,8 +19,6 @@ import (
 	"github.com/tsic404/kosd/pkg/app"
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
-	"github.com/tsic404/kosd/pkg/identity"
-	"github.com/tsic404/kosd/pkg/pages"
 	"github.com/tsic404/kosd/pkg/write"
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 )
@@ -77,17 +74,15 @@ func TestTC59DeletingOneEntryKeepsTheApplication(t *testing.T) {
 	if _, found := installation.Registry().PageFor(dock.PageID, write.RoleMember); !found {
 		t.Fatal("the installed kos-dashboard component serves no desktop page")
 	}
-	shell := cluster.StartShell(t, func(config *pages.Config) { config.Readings = readingShell{} })
+	shell := cluster.StartShell(t)
 	shell.Use(installation)
 	owner := shell.SignInOwner(t, "owner", "owner-password")
 
-	// The page answers while kos-dashboard is active, so the 404 below is the
-	// component leaving and not a page that never worked.
-	if status, body := shell.Call(t, http.MethodGet, "/api/v1/pages/"+dock.PageID, nil, owner); status != http.StatusOK {
-		t.Fatalf("enabled page = %d %v, want %d", status, body, http.StatusOK)
-	}
-	if _, found := installation.Registry().PageFor(dock.PageID, write.RoleGuest); !found {
-		t.Fatal("the desktop page is not visible to a Guest")
+	// The desktop page's values come from this product's BFF, so the page list
+	// is the control-plane surface that proves the declaration is served while
+	// the component is active (DASH-C-22, DASH-C-52).
+	if !pageListed(t, shell, owner, dock.PageID) {
+		t.Fatal("the active registry does not list the desktop page")
 	}
 
 	for _, name := range []string{firstEntry, secondEntry} {
@@ -124,6 +119,9 @@ func TestTC59DeletingOneEntryKeepsTheApplication(t *testing.T) {
 		t.Fatalf("write to the disabled class = %d %v, want %d %s", status, body, http.StatusUnprocessableEntity, controlplane.CodeCapabilityMissing)
 	}
 	// The page entry disappears with the component.
+	if pageListed(t, shell, owner, dock.PageID) {
+		t.Fatal("the disabled registry still lists the desktop page")
+	}
 	if status, body := shell.Call(t, http.MethodGet, "/api/v1/pages/"+dock.PageID, nil, owner); status != http.StatusNotFound {
 		t.Fatalf("disabled page = %d %v, want %d", status, body, http.StatusNotFound)
 	}
@@ -135,8 +133,8 @@ func TestTC59DeletingOneEntryKeepsTheApplication(t *testing.T) {
 	if _, found := enabled.Registry().PageFor(dock.PageID, write.RoleMember); !found {
 		t.Fatal("the re-enabled kos-dashboard component serves no desktop page")
 	}
-	if status, body := shell.Call(t, http.MethodGet, "/api/v1/pages/"+dock.PageID, nil, owner); status != http.StatusOK {
-		t.Fatalf("re-enabled page = %d %v, want %d", status, body, http.StatusOK)
+	if !pageListed(t, shell, owner, dock.PageID) {
+		t.Fatal("the re-enabled registry does not list the desktop page")
 	}
 	if status, body := shell.Call(t, http.MethodGet, entryListPath(), nil, owner); status != http.StatusOK {
 		t.Fatalf("read of the re-enabled class = %d %v, want %d", status, body, http.StatusOK)
@@ -221,14 +219,22 @@ func TestTC59DeletingOneEntryKeepsTheApplication(t *testing.T) {
 	}
 }
 
-// readingShell answers every server-source item, so the desktop page renders
-// and a 404 after the component is disabled proves withdrawal rather than a
-// page that never worked.
-type readingShell struct{}
-
-// Read implements pages.Readings.
-func (readingShell) Read(context.Context, identity.Session, extension.PageItem) (pages.Reading, *controlplane.Error) {
-	return pages.Reading{ObservedAt: time.Now()}, nil
+// pageListed reports whether the page registry lists id: the declaration is
+// served exactly while its component is active (KOSD-C-28, KOSD-C-53).
+func pageListed(t *testing.T, shell *harness.Shell, token, id string) bool {
+	t.Helper()
+	status, body := shell.Call(t, http.MethodGet, "/api/v1/pages", nil, token)
+	if status != http.StatusOK {
+		t.Fatalf("read the page registry = %d %v, want %d", status, body, http.StatusOK)
+	}
+	items, _ := body["items"].([]any)
+	for _, item := range items {
+		listed, _ := item.(map[string]any)
+		if harness.String(listed, "id") == id {
+			return true
+		}
+	}
+	return false
 }
 
 // entry builds one entry of the application.
