@@ -1,2 +1,5 @@
 # Control-plane binaries `make test` unpacks; they are downloaded, not tracked.
 bin/
+
+# `make package` writes the extension artifact here; a release publishes it.
+dist/

@@ -55,3 +55,6 @@ jobs:
 
       - name: Acceptance suite
         run: make acceptance
+
+      - name: Build the extension package
+        run: make package

@@ -126,7 +126,10 @@ func TestTC138UninstallingAnApplicationRemovesItsEntries(t *testing.T) {
 		t.Fatalf("declared controllers = %+v, want the entry lifecycle controller", declaration.Contributions.Controllers)
 	}
 	if classes := installation.Registry().ObjectClasses(); len(classes) != 1 ||
-		len(classes[0].References) != 1 || classes[0].References[0] != dock.ApplicationRefPath {
+		len(classes[0].References) != 1 ||
+		classes[0].References[0] != (extension.Reference{
+			Path: dock.ApplicationRefPath, Group: api.Group, Kind: dock.ApplicationKind,
+		}) {
 		t.Fatalf("served entry class = %+v, want the application reference path", classes)
 	}
 	// One class has one controller (C-20): a second contribution for it is refused.
