@@ -170,6 +170,11 @@ func Declaration() extension.Declaration {
 	}
 }
 
+// itemReference is the reference the shell dispatches on: the product
+// identifier in front of the key is what routes the item to this product
+// (KOSD-C-22).
+func itemReference(item string) string { return Identifier + "/" + item }
+
 // DesktopPage is the desktop C-52 describes: the entries, the installed
 // applications, the recent list the browser holds and the notification centre's
 // recent events. Entries carry the modification entry; the notification centre
@@ -183,12 +188,12 @@ func DesktopPage() extension.Page {
 		Items: []extension.PageItem{
 			{
 				ID: "entries", Label: "桌面条目",
-				Source: extension.PageSourceObject, Reference: EntryKind,
+				Source: extension.PageSourceObject, Reference: itemReference(EntryKind),
 				Action: ActionRemoveEntry,
 			},
 			{
 				ID: "applications", Label: "已安装应用",
-				Source: extension.PageSourceObject, Reference: "Application",
+				Source: extension.PageSourceObject, Reference: itemReference(ApplicationKind),
 				Reason: "桌面只打开应用，不修改应用",
 			},
 			{
@@ -198,7 +203,7 @@ func DesktopPage() extension.Page {
 			},
 			{
 				ID: "notifications", Label: "通知中心",
-				Source: extension.PageSourceObject, Reference: "Event",
+				Source: extension.PageSourceObject, Reference: itemReference("Event"),
 				Action: ActionMarkNotificationsRead,
 			},
 		},
