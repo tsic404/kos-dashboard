@@ -3,3 +3,8 @@ bin/
 
 # `make package` writes the extension artifact here; a release publishes it.
 dist/
+
+# `make coverage` writes the unit-test line-coverage profiles here; they are
+# local artifacts, the gate reads them and reports the numbers.
+coverage.out
+coverage-js.lcov

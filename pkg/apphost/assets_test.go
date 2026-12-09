@@ -217,3 +217,74 @@ func writeFile(directory, name, content string) error {
 	}
 	return os.WriteFile(filepath.Join(directory, name), []byte(content), 0o644)
 }
+
+// TestMemoryAssets__PublishReadRoundTrip checks the in-process store: the files a
+// deployment publishes are served under the versioned address, and a digest or a
+// path the package does not hold is refused (KOSD-C-73).
+func TestMemoryAssets__PublishReadRoundTrip(t *testing.T) {
+	store := apphost.NewMemoryAssets()
+	files := map[string][]byte{"index.html": []byte("<html>v1</html>"), "app.css": []byte("body{}")}
+	if err := store.Publish("files-ext", "1.0.0", "sha256:abc", files); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	for path, want := range files {
+		asset := assetFixture()
+		asset.Path = path
+		content, err := store.Read(t.Context(), asset)
+		if err != nil || string(content) != string(want) {
+			t.Fatalf("read %q = %q, %v, want the published bytes", path, content, err)
+		}
+	}
+	// The store copies the bytes it holds: mutating the published map does not
+	// change what the package serves.
+	files["index.html"] = []byte("tampered")
+	content, err := store.Read(t.Context(), assetFixture())
+	if err != nil || string(content) != "<html>v1</html>" {
+		t.Fatalf("read after the caller mutated its map = %q, %v, want the published bytes", content, err)
+	}
+}
+
+// TestMemoryAssets__PublishRefusesChangedContent checks that a version already
+// published is never silently rewritten: another digest or other bytes are
+// refused, while the same bytes under another spelling are accepted (KOSD-C-73).
+func TestMemoryAssets__PublishRefusesChangedContent(t *testing.T) {
+	store := apphost.NewMemoryAssets()
+	files := map[string][]byte{"index.html": []byte("v1")}
+	if err := store.Publish("files-ext", "1.0.0", "sha256:abc", files); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if err := store.Publish("files-ext", "1.0.0", "sha256:def", files); err == nil {
+		t.Fatal("republishing with another digest was accepted, want a refusal")
+	}
+	if err := store.Publish("files-ext", "1.0.0", "sha256:abc", map[string][]byte{"index.html": []byte("v2")}); err == nil {
+		t.Fatal("republishing other bytes was accepted, want a refusal")
+	}
+	if err := store.Publish("files-ext", "1.0.0", "sha256:abc", map[string][]byte{"./index.html": []byte("v1")}); err != nil {
+		t.Fatalf("republishing the same bytes = %v, want it accepted", err)
+	}
+	// A publish naming no extension, version or digest is refused before any
+	// state is written.
+	if err := store.Publish("", "1.0.0", "sha256:abc", files); err == nil {
+		t.Fatal("publishing with no extension was accepted, want a refusal")
+	}
+}
+
+// TestMemoryAssets__ReadRefusesUnaddressedAndUnknown checks the two refusals one
+// read answers with: a digest or version the store does not hold is unaddressed,
+// and a path the package does not ship is unknown (KOSD-C-73).
+func TestMemoryAssets__ReadRefusesUnaddressedAndUnknown(t *testing.T) {
+	store := apphost.NewMemoryAssets()
+	if err := store.Publish("files-ext", "1.0.0", "sha256:abc", map[string][]byte{"index.html": []byte("v1")}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	other := assetFixture()
+	other.Digest = "sha256:def"
+	if _, err := store.Read(t.Context(), other); !errors.Is(err, apphost.ErrAssetUnaddressed) {
+		t.Fatalf("read with another digest = %v, want %v", err, apphost.ErrAssetUnaddressed)
+	}
+	missing := assetFixture()
+	missing.Path = "absent.css"
+	if _, err := store.Read(t.Context(), missing); !errors.Is(err, apphost.ErrAssetUnknown) {
+		t.Fatalf("read of an absent path = %v, want %v", err, apphost.ErrAssetUnknown)
+	}
+}

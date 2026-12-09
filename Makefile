@@ -1,10 +1,11 @@
-# Local entry points for the desktop front. CI runs `lint`, `test`,
-# `acceptance` and `package`, one step per target.
+# Local entry points for the desktop front. CI runs `lint`, `unit`, `coverage`,
+# `acceptance`, `smoke` and `package`, one step per target.
 #
 # The browser shell is plain ES modules with no build step, so its entry points
-# are a syntax check and the Node test runner; both are part of `lint` and
-# `test`. `package` is the build entry: the only way an installable artifact is
-# produced. Nothing here pushes or publishes: the repository is the delivery.
+# are a syntax check and the Node test runner; the unit cases run in `unit` and
+# the browser-side acceptance cases in `acceptance`. `package` is the build
+# entry: the only way an installable artifact is produced. Nothing here pushes
+# or publishes: the repository is the delivery.
 
 SHELL := /bin/sh
 GO ?= go
@@ -23,7 +24,7 @@ ENVTEST_STAMP := $(ENVTEST_ASSETS)/.version
 # the post-unpack check read this same list, so a partial unpack stays unusable.
 ENVTEST_BINARIES := kube-apiserver etcd
 
-.PHONY: all build verify fmt-check vet js-check js-test lint test acceptance acceptance-window-layout package envtest-version envtest-assets clean
+.PHONY: all build verify fmt-check vet js-check js-unit js-acceptance js-test lint unit smoke test coverage acceptance acceptance-window-layout package envtest-version envtest-assets clean
 
 all: verify test
 
@@ -51,16 +52,54 @@ vet:
 js-check:
 	@for file in $$(git ls-files '*.js'); do $(JS) --check "$$file" || exit 1; done
 
-js-test:
-	$(JS) --test tests/shell/*.test.js tests/acceptance/*/*.test.js
+# js-unit runs the browser shell's unit cases: tests/shell covers the modules
+# under pkg/bff/assets/shell. The cases assert UTC timestamps, so the zone is
+# pinned for the same result outside a UTC host.
+js-unit:
+	TZ=UTC $(JS) --test tests/shell/*.test.js
+
+# js-acceptance runs the browser-side cases that sit beside the Go acceptance
+# suites; they are integration evidence, not part of the unit selection.
+js-acceptance:
+	TZ=UTC $(JS) --test tests/acceptance/*/*.test.js
+
+js-test: js-unit js-acceptance
 
 lint: fmt-check vet js-check
 
-# test needs a kube-apiserver and etcd; the assets are the pinned envtest release.
-test: envtest-assets js-test
-	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test ./...
+# unit runs every suite that needs no control plane: the Go packages in the
+# coverage scope and the browser shell's unit cases. The CLI smoke test and the
+# acceptance suites are separate selections.
+unit: js-unit
+	$(GO) test $(COVERAGE_PKGS) -count=1
 
-acceptance: envtest-assets
+# smoke re-enters the real binary and serves the front on a loopback port. It
+# needs no API server, but it exercises the process entry, so the `integration`
+# build tag keeps it out of the unit selection.
+smoke:
+	$(GO) test -tags integration ./cmd/kos-dashboard -count=1
+
+# test is the full local entry: unit suites, the CLI smoke, and the acceptance
+# suites that need the pinned control plane.
+test: unit smoke acceptance
+
+# coverage reports repo-level line coverage of the production source this
+# repository ships: the Go packages under cmd, internal and pkg, plus the 16
+# browser shell modules the BFF serves. Test code and acceptance fixtures are
+# not counted; a shell module no case loads counts as uncovered. The gate
+# compares the unrounded covered/total lines, so 79.99% fails and exactly 80%
+# passes. `make coverage` needs no envtest binaries.
+COVERAGE_MIN ?= 80
+COVERAGE_PROFILE ?= coverage.out
+COVERAGE_JS_PROFILE ?= coverage-js.lcov
+COVERAGE_PKGS := ./cmd/... ./internal/... ./pkg/...
+
+coverage:
+	COVERAGE_MIN="$(COVERAGE_MIN)" COVERAGE_PROFILE="$(COVERAGE_PROFILE)" \
+	COVERAGE_JS_PROFILE="$(COVERAGE_JS_PROFILE)" GO="$(GO)" JS="$(JS)" \
+	sh hack/coverage.sh
+
+acceptance: envtest-assets js-acceptance
 	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test ./tests/... -count=1 -v
 
 # acceptance-window-layout runs the four window-layout cases on their own; QA
