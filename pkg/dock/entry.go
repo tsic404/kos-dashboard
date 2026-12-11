@@ -20,6 +20,10 @@ import (
 type Spec struct {
 	// Application is the name of the Application in the entry's namespace.
 	Application string `json:"application"`
+	// Owner is the local account the entry belongs to. The front stamps it
+	// from the session on a write, and reads answer only the caller's own
+	// entries (DASH-C-82, DASH-C-84).
+	Owner string `json:"owner,omitempty"`
 	// DisplayName is the desktop label; empty means the application's name.
 	DisplayName string `json:"displayName,omitempty"`
 	// Icon is the display icon.

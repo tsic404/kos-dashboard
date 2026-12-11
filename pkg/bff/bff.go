@@ -24,6 +24,7 @@ import (
 	"github.com/tsic404/kosd/pkg/controlplane"
 
 	"github.com/tsic404/kos-dashboard/pkg/apphost"
+	"github.com/tsic404/kos-dashboard/pkg/dock"
 )
 
 const (
@@ -179,6 +180,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.logout)
 	mux.HandleFunc("GET /api/v1/desktop", s.desktop)
+	// The caller's own desktop entries for one instance (DASH-C-84). The
+	// writes that pin and remove them stay on the control-plane resource API
+	// and are judged on their way out (DASH-C-82).
+	mux.HandleFunc("GET "+dock.ShortcutsPath, s.listShortcuts)
 	mux.HandleFunc("GET /api/v1/stream", s.stream)
 	mux.HandleFunc("GET "+appsPath, s.applications)
 

@@ -1,6 +1,7 @@
 package bff
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 type upstreamCall struct {
 	Method string
 	Path   string
+	Query  url.Values
 	Header http.Header
 	Body   string
 }
@@ -35,8 +37,10 @@ func newFakeControlPlane(t *testing.T, handlers map[string]http.HandlerFunc) (*f
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		fake.calls = append(fake.calls, upstreamCall{
-			Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone(), Body: string(body),
+			Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), Header: r.Header.Clone(), Body: string(body),
 		})
+		// Hand the body back to the route: the recorder only observes it.
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		if handler, found := fake.handlers[r.Method+" "+r.URL.Path]; found {
 			handler(w, r)
 			return
@@ -215,6 +219,7 @@ func TestDesktopPageSurvivesAnUnavailableReadState(t *testing.T) {
 	}
 	_, upstream := newFakeControlPlane(t, map[string]http.HandlerFunc{
 		"POST /api/v1/auth/login":            loginHandlers()["POST /api/v1/auth/login"],
+		"GET /api/v1/auth/session":           controlPlaneSession()["GET /api/v1/auth/session"],
 		"GET /api/v1/resources/DesktopEntry": list,
 		"GET /api/v1/resources/Application":  list,
 		"GET /api/v1/resources/Endpoint":     list,

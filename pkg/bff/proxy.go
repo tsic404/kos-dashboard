@@ -15,6 +15,9 @@ import (
 var hopHeaders = []string{
 	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
 	"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+	// The body a judge rewrote may differ from the browser's, so its length is
+	// never copied; the upstream request carries the length it actually sends.
+	"Content-Length",
 }
 
 // proxy forwards one control-plane request. The upstream answer is copied
@@ -41,7 +44,11 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, http.StatusUnauthorized, "unauthenticated", "会话无效或已过期，请重新登录", "authorize")
 		return
 	}
-	body, ok := s.judgePreferenceWrite(w, r)
+	body, ok := s.judgePreferenceWrite(w, r, r.Body)
+	if !ok {
+		return
+	}
+	body, ok = s.judgeShortcutWrite(w, r, token, body)
 	if !ok {
 		return
 	}
@@ -205,15 +212,15 @@ func decodeJSON(payload []byte, target any) error {
 // domains before it reaches the control plane, so a value the desktop cannot
 // read back never lands in the account's store (DASH-C-27). A body of another
 // route is forwarded untouched.
-func (s *Server) judgePreferenceWrite(w http.ResponseWriter, r *http.Request) (io.Reader, bool) {
+func (s *Server) judgePreferenceWrite(w http.ResponseWriter, r *http.Request, submitted io.Reader) (io.Reader, bool) {
 	if r.Method != http.MethodPut {
-		return r.Body, true
+		return submitted, true
 	}
 	domain, key, matched := productPreferencePath(r.URL.Path)
 	if !matched {
-		return r.Body, true
+		return submitted, true
 	}
-	body, err := readBody(r)
+	body, err := io.ReadAll(io.LimitReader(submitted, maxBodyBytes))
 	if err != nil {
 		writeFailure(w, http.StatusBadRequest, "invalid_request", "偏好值无法读取", "validate")
 		return nil, false
