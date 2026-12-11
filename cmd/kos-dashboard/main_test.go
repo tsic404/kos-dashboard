@@ -1,12 +1,25 @@
 package main
 
 import (
+	"encoding/base64"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+// TestMain re-enters the real command under KOSD_MAIN_UNDER_TEST so the tests
+// can drive main and run's serving path on a free loopback port (the standard
+// Go re-exec idiom). Without the marker the ordinary tests run.
+func TestMain(m *testing.M) {
+	if os.Getenv("KOSD_MAIN_UNDER_TEST") == "1" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
 
 // validOptions is the least configuration the process can serve with.
 func validOptions() options {
@@ -117,5 +130,111 @@ func TestServerServesAssetsFromTheConfiguredRoot(t *testing.T) {
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("asset read = %d %s, want %d: the route did not reach the asset store",
 			response.Code, response.Body.String(), http.StatusForbidden)
+	}
+}
+
+// TestValidate__RejectsAConsoleOriginWithAQueryOrFragment checks the
+// console origin is judged as a bare origin: a query or a fragment would
+// change the address the frame guard compares (KOSD-F-18).
+func TestValidate__RejectsAConsoleOriginWithAQueryOrFragment(t *testing.T) {
+	config := validOptions()
+	config.consoleOrigin = "https://console.example.test/?kosd=1"
+	if err := config.validate(); err == nil {
+		t.Fatal("a console origin with a query passed for an origin")
+	}
+
+	config.consoleOrigin = "https://console.example.test/#top"
+	if err := config.validate(); err == nil {
+		t.Fatal("a console origin with a fragment passed for an origin")
+	}
+}
+
+// TestValidate__RejectsAConsoleOriginWithoutASchemeOrHost checks a path-only or
+// schemeless value is not an origin the frame guard can compare.
+func TestValidate__RejectsAConsoleOriginWithoutASchemeOrHost(t *testing.T) {
+	config := validOptions()
+	config.consoleOrigin = "/console/only/a/path"
+	if err := config.validate(); err == nil {
+		t.Fatal("a path passed for an origin")
+	}
+}
+
+// TestRun__FailsWhenTheConsoleOriginIsMissing checks run fails at start, before
+// it builds the front, when the frame guard has no console origin (KOSD-F-18).
+func TestRun__FailsWhenTheConsoleOriginIsMissing(t *testing.T) {
+	args := []string{"-app-assets-root", t.TempDir()}
+	if err := run(args); err == nil {
+		t.Fatal("run served without a console origin")
+	}
+}
+
+// TestRun__FailsOnAnUnknownFlag checks flag parsing errors surface as run's error.
+func TestRun__FailsOnAnUnknownFlag(t *testing.T) {
+	if err := run([]string{"-no-such-flag"}); err == nil {
+		t.Fatal("run accepted an unknown flag")
+	}
+}
+
+// TestNewServer__RejectsAnUpstreamWithoutASchemeOrHost checks the upstream base
+// URL is judged before the front is built.
+func TestNewServer__RejectsAnUpstreamWithoutASchemeOrHost(t *testing.T) {
+	config := validOptions()
+	config.upstream = "not-a-base-url"
+	if _, _, err := newServer(config, nil); err == nil {
+		t.Fatal("newServer accepted an upstream that is not a base URL")
+	}
+}
+
+// TestSessionKey__ReadsTheConfiguredSealKey checks the environment key is
+// decoded as the process seal key (KOSD-C-73).
+func TestSessionKey__ReadsTheConfiguredSealKey(t *testing.T) {
+	encoded := base64.RawStdEncoding.EncodeToString([]byte("a-configured-seal-key"))
+	t.Setenv("KOS_DASHBOARD_SESSION_KEY", encoded)
+	key, err := sessionKey()
+	if err != nil {
+		t.Fatalf("read the session key: %v", err)
+	}
+	if string(key) != "a-configured-seal-key" {
+		t.Fatalf("session key = %q, want the decoded configured key", key)
+	}
+}
+
+// TestSessionKey__DrawsRandomWhenUnset checks the process still starts (with a
+// key that ends sessions on restart) when no key is configured.
+func TestSessionKey__DrawsRandomWhenUnset(t *testing.T) {
+	t.Setenv("KOS_DASHBOARD_SESSION_KEY", "")
+	key, err := sessionKey()
+	if err != nil {
+		t.Fatalf("read the session key: %v", err)
+	}
+	if key != nil {
+		t.Fatalf("session key = %q, want nil when unset", key)
+	}
+}
+
+// TestSessionKey__RejectsAValueThatIsNotBase64 checks a misconfigured key fails
+// at start rather than signing addresses with a corrupt key.
+func TestSessionKey__RejectsAValueThatIsNotBase64(t *testing.T) {
+	t.Setenv("KOS_DASHBOARD_SESSION_KEY", "!!!not base64!!!")
+	if _, err := sessionKey(); err == nil {
+		t.Fatal("a session key that is not base64 is accepted")
+	}
+}
+
+// TestRun__StopsWhenTheAddressIsAlreadyBound checks run reports the bind failure
+// instead of serving nothing quietly: the port is taken, so ListenAndServe fails.
+func TestRun__StopsWhenTheAddressIsAlreadyBound(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("bind a port: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	args := []string{
+		"-address", listener.Addr().String(),
+		"-console-origin", "https://console.example.test",
+		"-app-assets-root", t.TempDir(),
+	}
+	if err := run(args); err == nil {
+		t.Fatal("run served on an address that was already bound")
 	}
 }

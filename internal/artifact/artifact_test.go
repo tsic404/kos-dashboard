@@ -3,6 +3,7 @@ package artifact_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"sigs.k8s.io/yaml"
@@ -112,5 +113,189 @@ func TestWrite__NamesThePackageAndDigestTheInstallObjectCarries(t *testing.T) {
 	}
 	if pkg["digest"] != digest {
 		t.Fatalf("component digest = %v, want %s", pkg["digest"], digest)
+	}
+}
+
+// TestArchiveName__IsTheReferenceTheComponentNames pins the published file
+// name the control plane reads from its package directory and the system
+// component references (KOSD-C-17).
+func TestArchiveName__IsTheReferenceTheComponentNames(t *testing.T) {
+	name := artifact.ArchiveName()
+	want := "kos-dashboard-" + dock.Version + ".tar.gz"
+	if name != want {
+		t.Fatalf("archive name = %s, want %s", name, want)
+	}
+}
+
+// TestDeclaration__RoundTripsTheKernelDeclarationThroughJSON checks the packer
+// reads a decoded JSON document holding the same identity the kernel declares
+// (KOSD-C-18).
+func TestDeclaration__RoundTripsTheKernelDeclarationThroughJSON(t *testing.T) {
+	document, err := artifact.Declaration()
+	if err != nil {
+		t.Fatalf("decode the declaration: %v", err)
+	}
+	identifier, _ := document["identifier"].(string)
+	if identifier != dock.Identifier {
+		t.Fatalf("identifier = %v, want %s", document["identifier"], dock.Identifier)
+	}
+	version, _ := document["version"].(string)
+	if version != dock.Version {
+		t.Fatalf("version = %v, want %s", document["version"], dock.Version)
+	}
+	framework, _ := document["frameworkVersion"].(string)
+	if framework != dock.FrameworkVersion {
+		t.Fatalf("frameworkVersion = %v, want %s", document["frameworkVersion"], dock.FrameworkVersion)
+	}
+	contributions, has := document["contributions"].(map[string]any)
+	if !has || len(contributions) == 0 {
+		t.Fatalf("declaration %v carries no contributions", document)
+	}
+}
+
+// TestBuild__DigestMatchesWhatTheSidecarRecords checks Build returns the same
+// digest the archive is verified with, so the sidecar binds the reference
+// (KOSD-C-17).
+func TestBuild__DigestMatchesWhatTheSidecarRecords(t *testing.T) {
+	pkg, archive, err := artifact.Build()
+	if err != nil {
+		t.Fatalf("build the package: %v", err)
+	}
+	if len(archive) == 0 {
+		t.Fatal("build returned an empty archive")
+	}
+	if pkg.Digest.String() == "" {
+		t.Fatal("the package carries no digest")
+	}
+	verified, err := packaging.Verify(archive, pkg.Digest)
+	if err != nil {
+		t.Fatalf("verify the archive against the package digest: %v", err)
+	}
+	if verified.Digest != pkg.Digest {
+		t.Fatalf("verified digest = %s, package digest = %s", verified.Digest, pkg.Digest)
+	}
+}
+
+// TestSystemComponent__EncodesAScopedObjectWithTheAttributionMarker checks the
+// rendered object is YAML the installer reads: cluster-scoped kind, the
+// package reference and digest, and the managed-by marker an unmarked object
+// lacks (KOSD-C-02, KOSD-C-17).
+func TestSystemComponent__EncodesAScopedObjectWithTheAttributionMarker(t *testing.T) {
+	encoded, err := artifact.SystemComponent("sha256:abc")
+	if err != nil {
+		t.Fatalf("render the system component: %v", err)
+	}
+	var object map[string]any
+	if err := yaml.Unmarshal(encoded, &object); err != nil {
+		t.Fatalf("decode the system component: %v", err)
+	}
+	if object["apiVersion"] != "kos.tsic.top/v1beta1" || object["kind"] != "SystemComponent" {
+		t.Fatalf("object = %v, want a kos.tsic.top/v1beta1 SystemComponent", object)
+	}
+	metadata, _ := object["metadata"].(map[string]any)
+	if metadata["name"] != dock.Identifier {
+		t.Fatalf("component name = %v, want %s", metadata["name"], dock.Identifier)
+	}
+	labels, _ := metadata["labels"].(map[string]any)
+	if labels["managed-by"] != "kosd" {
+		t.Fatalf("labels = %v, want the kosd attribution", labels)
+	}
+	spec, _ := object["spec"].(map[string]any)
+	pkg, _ := spec["package"].(map[string]any)
+	if pkg["reference"] != artifact.ArchiveName() {
+		t.Fatalf("reference = %v, want %s", pkg["reference"], artifact.ArchiveName())
+	}
+	if pkg["digest"] != "sha256:abc" {
+		t.Fatalf("digest = %v, want sha256:abc", pkg["digest"])
+	}
+}
+
+// TestWrite__CreatesTheOutputDirectoryAndWritesASidecarWithOneTrailingNewline
+// checks the release writes the archive into a directory that does not exist
+// yet, and the digest sidecar carries exactly one digest and a newline.
+func TestWrite__CreatesTheOutputDirectoryAndWritesASidecarWithOneTrailingNewline(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "does", "not", "exist")
+	result, err := artifact.Write(dir)
+	if err != nil {
+		t.Fatalf("write the package: %v", err)
+	}
+	archive, err := os.Stat(result.Archive)
+	if err != nil {
+		t.Fatalf("the archive was not written: %v", err)
+	}
+	if archive.Size() == 0 {
+		t.Fatal("the written archive is empty")
+	}
+	sidecar, err := os.ReadFile(result.Digest)
+	if err != nil {
+		t.Fatalf("read the digest sidecar: %v", err)
+	}
+	if len(sidecar) == 0 || sidecar[len(sidecar)-1] != '\n' {
+		t.Fatalf("digest sidecar = %q, want one digest and a newline", sidecar)
+	}
+	body := string(sidecar[:len(sidecar)-1])
+	if strings.Contains(body, "\n") {
+		t.Fatalf("digest sidecar = %q, want exactly one digest line", sidecar)
+	}
+	if _, err := os.Stat(result.Component); err != nil {
+		t.Fatalf("the system component was not written: %v", err)
+	}
+}
+
+// TestWrite__FailsWhenTheOutputDirectoryCannotBeCreated checks a write into a
+// path whose parent is a file reports the create failure instead of serving a
+// partial release (KOSD-C-17).
+func TestWrite__FailsWhenTheOutputDirectoryCannotBeCreated(t *testing.T) {
+	root := t.TempDir()
+	blocked := filepath.Join(root, "blocked")
+	if err := os.WriteFile(blocked, []byte("a file"), 0o644); err != nil {
+		t.Fatalf("write the blocking file: %v", err)
+	}
+	dir := filepath.Join(blocked, "subdir")
+	if _, err := artifact.Write(dir); err == nil {
+		t.Fatal("Write created an output directory under a file")
+	}
+}
+
+// TestWrite__FailsWhenTheArchivePathCannotBeWritten checks a release into a
+// directory where the archive path is occupied by a directory reports the
+// write failure instead of writing a partial release.
+func TestWrite__FailsWhenTheArchivePathCannotBeWritten(t *testing.T) {
+	dir := t.TempDir()
+	archivePath := filepath.Join(dir, artifact.ArchiveName())
+	if err := os.MkdirAll(archivePath, 0o755); err != nil {
+		t.Fatalf("block the archive path: %v", err)
+	}
+	if _, err := artifact.Write(dir); err == nil {
+		t.Fatal("Write wrote an archive over a directory")
+	}
+}
+
+// TestWrite__FailsWhenTheDigestSidecarPathCannotBeWritten checks a sidecar
+// path occupied by a directory reports the write failure: without the sidecar
+// the reference would name bytes no digest binds (KOSD-C-17).
+func TestWrite__FailsWhenTheDigestSidecarPathCannotBeWritten(t *testing.T) {
+	dir := t.TempDir()
+	sidecarPath := filepath.Join(dir, artifact.ArchiveName()+artifact.DigestSuffix)
+	if err := os.MkdirAll(sidecarPath, 0o755); err != nil {
+		t.Fatalf("block the sidecar path: %v", err)
+	}
+	if _, err := artifact.Write(dir); err == nil {
+		t.Fatal("Write wrote a digest over a directory")
+	}
+}
+
+// TestWrite__FailsWhenTheComponentPathCannotBeWritten checks a component path
+// occupied by a directory reports the write failure: an unreadable component
+// would leave the package installed without its installer object (KOSD-C-17).
+func TestWrite__FailsWhenTheComponentPathCannotBeWritten(t *testing.T) {
+	dir := t.TempDir()
+	componentPath := filepath.Join(dir, artifact.ComponentName)
+	if err := os.MkdirAll(componentPath, 0o755); err != nil {
+		t.Fatalf("block the component path: %v", err)
+	}
+	if _, err := artifact.Write(dir); err == nil {
+		t.Fatal("Write wrote a component over a directory")
 	}
 }

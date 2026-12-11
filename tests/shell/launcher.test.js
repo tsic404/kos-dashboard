@@ -99,3 +99,20 @@ test("未就绪的贡献只报告原因，不产生应用入口", () => {
   assert.match(html, /清单缺少 entry/);
   assert.ok(!html.includes('data-launcher-app="broken"'), "声明无效的应用出现了入口");
 });
+
+test("同名程序按实例分别列出与搜索", () => {
+  const first = { ...filesApp, id: "files-a", extension: "files-a-ext" };
+  const second = { ...filesApp, id: "files-b", extension: "files-b-ext" };
+  assert.deepEqual(filterApps([first, second], "文件").map((app) => app.id), ["files-a", "files-b"]);
+  const html = renderLauncher({
+    launcher: { ...launcherView, applications: ["files-a", "files-b"] },
+    apps: [first, second],
+    windows: [],
+    recent: [],
+    query: "",
+    open: true,
+    refusals: [],
+  });
+  assert.match(html, /data-launcher-app="files-a"/);
+  assert.match(html, /data-launcher-app="files-b"/);
+});

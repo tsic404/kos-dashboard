@@ -528,3 +528,44 @@ func TestRefusedReadKeepsTheControlPlaneEnvelope(t *testing.T) {
 		t.Fatalf("envelope = %v, want the API's code", envelope)
 	}
 }
+
+// TestPageProjection__KeepsEntryOrderAndCarriesNoPreference checks DASH-TC-14's
+// projection side: the page lists entries in their declared order, and the
+// account's preference values never enter the projection.
+func TestPageProjection__KeepsEntryOrderAndCarriesNoPreference(t *testing.T) {
+	entries := []read{
+		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "second"}, observedAt: fixedNow.Add(-time.Minute),
+			object: object("default", "second", map[string]any{
+				"application": "files", "displayName": "第二", "visibility": "everyone", "order": 2,
+			}, nil)},
+		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "first"}, observedAt: fixedNow.Add(-time.Minute),
+			object: object("default", "first", map[string]any{
+				"application": "files", "displayName": "第一", "visibility": "everyone", "order": 1,
+			}, nil)},
+	}
+	applications := []read{
+		{ref: Ref{Kind: "Application", Namespace: "default", Name: "files"}, observedAt: fixedNow.Add(-time.Minute),
+			object: object("default", "files", nil, map[string]any{"phase": "Ready", "health": map[string]any{"state": "Healthy"}})},
+	}
+	server := fakeControlPlane(t, entries, applications, nil, fixedNow.Add(-time.Minute), preferencesRead(map[string]string{
+		"layout": `{"schemaVersion":1,"position":"left","autoHide":true,"pinned":["files"]}`,
+	}))
+	page, err := newClient(t, server).Page(t.Context())
+	if err != nil {
+		t.Fatalf("read the desktop page: %v", err)
+	}
+
+	rendered := entriesOf(t, itemOf(t, page, ItemEntries))
+	if len(rendered) != 2 || rendered[0].Name != "first" || rendered[1].Name != "second" {
+		t.Fatalf("entries = %+v, want the declared order", rendered)
+	}
+	encoded, err := json.Marshal(page)
+	if err != nil {
+		t.Fatalf("encode the page: %v", err)
+	}
+	for _, leaked := range []string{"pinned", "autoHide", "layout"} {
+		if strings.Contains(string(encoded), leaked) {
+			t.Fatalf("projection carries the preference value %q", leaked)
+		}
+	}
+}

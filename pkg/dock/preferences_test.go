@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/tsic404/kos-dashboard/pkg/dock"
+	"github.com/tsic404/kosd/pkg/extension"
 )
 
 func TestDockLayoutIsReadBack(t *testing.T) {
@@ -62,5 +63,29 @@ func TestPinnedOrderKeepsUnpinnedApplicationsVisible(t *testing.T) {
 	// surfaces nothing (DASH-C-30).
 	if got := dock.PinnedOrder([]string{"absent"}, []string{"files"}); strings.Join(got, ",") != "files" {
 		t.Fatalf("order = %v, want only the installed application", got)
+	}
+}
+
+// TestDeclarationRetention__KeepsEntriesAndDeletesPreferences checks DASH-TC-15's
+// product declaration: uninstalling the extension keeps the user-authored
+// entries so a reinstall restores the desktop, deletes the per-account
+// preference domains, and names no kernel object for deletion.
+func TestDeclarationRetention__KeepsEntriesAndDeletesPreferences(t *testing.T) {
+	declaration := dock.Declaration()
+	retained := map[string]bool{}
+	for _, retention := range declaration.Retention {
+		retained[retention.Resource] = retention.Keep
+	}
+	if keep, found := retained[dock.EntryResource]; !found || !keep {
+		t.Fatalf("entry retention = %v, want the entries kept across a reinstall", retained)
+	}
+	if keep, found := retained[extension.ClassPreferences]; !found || keep {
+		t.Fatalf("preference retention = %v, want the preference domains deleted", retained)
+	}
+	if len(declaration.Retention) != 2 {
+		t.Fatalf("retention = %v, want only the entry class and the preferences", declaration.Retention)
+	}
+	if len(declaration.Contributions.Preferences) != 4 {
+		t.Fatalf("preference domains = %v, want the four declared domains", declaration.Contributions.Preferences)
 	}
 }

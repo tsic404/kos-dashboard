@@ -182,3 +182,95 @@ func TestValidateAcceptsLoopbackHTTPWhenAllowed(t *testing.T) {
 		t.Fatal("loopback entry accepted without allowing insecure entries")
 	}
 }
+
+// TestValidate__RefusesTheRemainingDeclarations checks the rest of the closed set:
+// a malformed identity, a repeated capability, an unparseable health address and a
+// non-HTTPS backend are all refused, so an incomplete declaration never surfaces a
+// half-usable entry (KOSD-C-73, KOSD-C-87).
+func TestValidate__RefusesTheRemainingDeclarations(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(map[string]any)
+		want   string
+	}{
+		"identity not usable in a url path": {
+			mutate: func(document map[string]any) { document["id"] = "Bad_ID" },
+			want:   "not lower-case",
+		},
+		"repeated permission": {
+			mutate: func(document map[string]any) {
+				document["permissions"] = []any{apphost.PermissionNotifications, apphost.PermissionNotifications}
+			},
+			want: "twice",
+		},
+		"health not absolute": {
+			mutate: func(document map[string]any) {
+				document["backend"] = map[string]any{"type": "http", "health": "svc/health"}
+			},
+			want: "absolute URL",
+		},
+		"plain http backend": {
+			mutate: func(document map[string]any) {
+				document["backend"] = map[string]any{"type": "http", "health": "http://svc.example.test/health"}
+			},
+			want: "not an HTTPS address",
+		},
+		"deep link escaping the root": {
+			mutate: func(document map[string]any) { document["deepLinks"] = []any{"//elsewhere/x"} },
+			want:   "not a path",
+		},
+	}
+	for name, test := range cases {
+		t.Run(name, func(t *testing.T) {
+			document := manifestDoc(t)
+			test.mutate(document)
+			manifest, err := apphost.DecodeManifest(encode(t, document))
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			err = manifest.Validate(apphost.ValidationOptions{})
+			if err == nil {
+				t.Fatalf("validate accepted %+v, want %q", manifest, test.want)
+			}
+			if !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validate error = %q, want it to mention %q", err, test.want)
+			}
+		})
+	}
+}
+
+// TestValidate__AcceptsABackendServiceOnItsOwnOrigin checks the optional backend
+// declaration: an HTTPS health address on another origin is valid, and it names a
+// backend origin the console may frame (KOSD-C-87).
+func TestValidate__AcceptsABackendServiceOnItsOwnOrigin(t *testing.T) {
+	document := manifestDoc(t)
+	document["backend"] = map[string]any{"type": "http", "health": "https://files-svc.example.test/health"}
+	manifest, err := apphost.DecodeManifest(encode(t, document))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if err := manifest.Validate(apphost.ValidationOptions{}); err != nil {
+		t.Fatalf("a backend on its own HTTPS origin refused: %v", err)
+	}
+	if got := manifest.BackendOrigin(); got != "https://files-svc.example.test" {
+		t.Fatalf("BackendOrigin = %q, want the backend's own origin", got)
+	}
+	if got := manifest.Origin(); got != "https://files.apps.example.test" {
+		t.Fatalf("Origin = %q, want the entry origin", got)
+	}
+}
+
+// TestBackendOriginWithNoService__NamesNoOrigin checks a UI-only application: it
+// declares no backend, so the console records no backend origin for it
+// (DASH-C-76, KOSD-C-87).
+func TestBackendOriginWithNoService__NamesNoOrigin(t *testing.T) {
+	manifest, err := apphost.DecodeManifest([]byte(validManifest))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if manifest.Backend != nil {
+		t.Fatalf("the fixture declares a backend, want a UI-only application")
+	}
+	if got := manifest.BackendOrigin(); got != "" {
+		t.Fatalf("BackendOrigin with no backend = %q, want none", got)
+	}
+}

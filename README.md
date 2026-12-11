@@ -132,12 +132,16 @@ make package   # 写出 dist/kos-dashboard-<version>.tar.gz、.digest 与 System
 
 ```sh
 make lint        # gofmt + go vet + 外壳模块语法检查
-make js-test     # 外壳用例（node --test）
-make test        # 单元与验收用例 + 外壳用例，需要 envtest（自动下载并校验 sha512）
-make acceptance  # 只跑 tests/acceptance，一条命令
+make unit        # 单元用例：Go（cmd/internal/pkg）与外壳单元，不需要 envtest
+make smoke       # 真实 CLI 进程冒烟（-tags integration）
+make test        # unit + smoke + acceptance，需要 envtest（自动下载并校验 sha512）
+make coverage    # 仓级行覆盖率（Go cmd/internal/pkg + 16 个外壳模块），低于 80% 即失败
+make acceptance  # 只跑 tests/acceptance 与同目录的外壳验收，一条命令
 ```
 
-外壳用例放 `tests/shell/`，以控制面回答的注册表与桌面页投影为输入，断言外壳渲染出的文档。浏览器侧的验收用例与 Go 用例同目录（`tests/acceptance/<TC 编号>/shell.test.js`），由 `make js-test` 运行。
+覆盖率按仓级生产可执行源码的行数核算：Go 取 `-coverprofile` 覆盖的 `cmd/internal/pkg` 行，外壳取 Node 覆盖的 `pkg/bff/assets/shell/*.js` 行。测试代码与 `tests/` 不计入；没有任何用例加载的外壳模块按未覆盖计入。门禁用未舍入的命中行/总行数比较，79.99% 失败、恰好 80% 通过；`make coverage` 不下载 envtest，需要支持 `--test-coverage-include-all` 的 Node（24.23+ 或 26.7+）。
+
+外壳单元用例放 `tests/shell/`，以控制面回答的注册表与桌面页投影为输入，断言外壳渲染出的文档，由 `make unit`（或 `make js-unit`）运行。浏览器侧的验收用例与 Go 用例同目录（`tests/acceptance/<TC 编号>/shell.test.js`），由 `make acceptance` 运行；`make js-test` 仍可一次跑完两类外壳用例。
 
 验收用例放实现仓 `tests/acceptance/<TC 编号>/`，与设计仓 `kos-dashboard/03-acceptance.md` 同名：
 

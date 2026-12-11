@@ -2,10 +2,10 @@ name: CI
 
 # The check a pull request can show before it is merged. The steps mirror the
 # Makefile entry points one to one: formatting, vet and the shell's syntax
-# check run on their own, then the unit and acceptance suites run against a
-# real API server, with the browser shell's tests alongside. The pinned
-# control-plane version is read from the Makefile, which is its only
-# declaration.
+# check run on their own, the unit suites and the coverage gate run with no
+# control plane, then the CLI smoke test and the acceptance suites run with the
+# pinned control plane, with the browser-side acceptance cases alongside. The
+# pinned control-plane version is read from the Makefile, its only declaration.
 
 on:
   pull_request:
@@ -35,10 +35,19 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Format and vet
         run: make lint
+
+      - name: Unit tests
+        run: make unit
+
+      - name: Unit line coverage gate
+        run: make coverage
+
+      - name: CLI smoke test
+        run: make smoke
 
       - name: Read the pinned envtest version
         id: envtest
@@ -49,9 +58,6 @@ jobs:
         with:
           path: bin/envtest
           key: envtest-${{ runner.os }}-${{ runner.arch }}-v${{ steps.envtest.outputs.version }}
-
-      - name: Unit and acceptance tests
-        run: make test
 
       - name: Acceptance suite
         run: make acceptance
