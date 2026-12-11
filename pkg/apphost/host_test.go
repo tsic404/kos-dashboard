@@ -103,10 +103,14 @@ type fakeIssuer struct {
 	count   int
 	entered chan struct{}
 	release chan struct{}
+	fail    error
 }
 
 // IssueWindowToken mints one distinct value per handshake.
 func (f *fakeIssuer) IssueWindowToken(ctx context.Context, _ apphost.WindowTokenRequest) (apphost.WindowToken, error) {
+	if f.fail != nil {
+		return apphost.WindowToken{}, f.fail
+	}
 	if f.entered != nil {
 		f.entered <- struct{}{}
 	}
@@ -552,5 +556,178 @@ func TestCloseTheControlPlaneRefusedStaysRetryable(t *testing.T) {
 	}
 	if revoked := fixture.revoker.revocations(); len(revoked) != 1 || revoked[0] != windowID {
 		t.Fatalf("revoked = %v, want the retried window", revoked)
+	}
+}
+
+// TestHandshakeAbandonedByAFailedMint__AllowsARetry checks the release of a window's
+// one handshake when the control plane could not mint: the reservation is given
+// back, so the same window can still receive a token (KOSD-C-75).
+func TestHandshakeAbandonedByAFailedMint__AllowsARetry(t *testing.T) {
+	fixture := newFixture(t)
+	window, _, err := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	fixture.issuer.fail = errors.New("the control plane is unavailable")
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer); !errors.Is(err, fixture.issuer.fail) {
+		t.Fatalf("handshake with a failing issuer = %v, want the mint failure", err)
+	}
+	// The window gave its reservation back: a retry, with the control plane
+	// answering again, delivers the token.
+	fixture.issuer.fail = nil
+	init, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer)
+
+	if err != nil || init.Token == "" {
+		t.Fatalf("retry after a failed mint = %+v, %v, want the token", init, err)
+	}
+}
+
+// TestHandshake__NeedsAnIssuer checks that a handshake with no control-plane issuer
+// fails closed rather than minting one the control plane would refuse
+// (KOSD-C-86).
+func TestHandshake__NeedsAnIssuer(t *testing.T) {
+	fixture := newFixture(t)
+	window, _, err := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := fixture.host.Handshake(context.Background(), fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), nil); !errors.Is(err, apphost.ErrTokenIssuerMissing) {
+		t.Fatalf("handshake without an issuer = %v, want %v", err, apphost.ErrTokenIssuerMissing)
+	}
+}
+
+// TestOriginOf__NamesTheWindowOriginAndRefusesTheRest checks the origin a served
+// document may be read from: the window origin for a live token, and nothing for
+// an unknown or an expired one (KOSD-C-87).
+func TestOriginOf__NamesTheWindowOriginAndRefusesTheRest(t *testing.T) {
+	fixture := newFixture(t)
+	init := handshake(t, fixture, "browser-a", "owner", "files")
+	origin, ok := fixture.host.OriginOf(init.Token)
+	if !ok || origin != "https://files.apps.example.test" {
+		t.Fatalf("OriginOf = %q, %v, want the application origin", origin, ok)
+	}
+	if _, ok := fixture.host.OriginOf("not-a-token"); ok {
+		t.Fatal("OriginOf resolved a value no window holds")
+	}
+	// An expired token answers no origin either.
+	fixture.clock.Advance(apphost.DefaultTokenTTL + time.Second)
+	if _, ok := fixture.host.OriginOf(init.Token); ok {
+		t.Fatal("OriginOf resolved an expired token")
+	}
+}
+
+// TestOrigins__ListsOnlyTheLiveApplications checks the preflight set: the origins
+// of the held windows, one per origin and none for a window whose application
+// went away (KOSD-C-87).
+func TestOrigins__ListsOnlyTheLiveApplications(t *testing.T) {
+	fixture := newFixture(t)
+	if handshake(t, fixture, "browser-a", "owner", "files").Token == "" {
+		t.Fatal("the first browser could not mount the application")
+	}
+	if handshake(t, fixture, "browser-b", "owner", "files").Token == "" {
+		t.Fatal("the second browser could not mount the application")
+	}
+	origins := fixture.host.Origins()
+	if len(origins) != 1 || origins[0] != "https://files.apps.example.test" {
+		t.Fatalf("origins = %v, want the application origin once (KOSD-C-87)", origins)
+	}
+	// A window whose application is gone stops advertising its origin.
+	gone := apphost.Load(nil, apphost.ValidationOptions{})
+	fixture.host.Apply(gone, "owner")
+	if origins := fixture.host.Origins(); len(origins) != 0 {
+		t.Fatalf("origins after the application went away = %v, want none", origins)
+	}
+}
+
+// TestDeclared__NamesWhatTheOpenedApplicationDeclared checks the entry and backend
+// origin the host learned when a window opened, and that an application no window
+// was opened for is reported as not held (DASH-C-76, KOSD-C-87).
+func TestDeclared__NamesWhatTheOpenedApplicationDeclared(t *testing.T) {
+	fixture := newFixture(t)
+	if _, ok := fixture.host.Declared("files"); ok {
+		t.Fatal("Declared answered for an application no window was opened for")
+	}
+	if _, _, err := fixture.host.Open(fixture.registry, "browser-a", "owner", "files"); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	declared, ok := fixture.host.Declared("files")
+	if !ok || declared.Origin != "https://files.apps.example.test" {
+		t.Fatalf("Declared = %+v, %v, want the entry origin", declared, ok)
+	}
+}
+
+// TestRevokeAccount__EndsEveryWindowAndToken checks the sign-out: the account's
+// windows enter the closing state and its tokens stop working, while another
+// account's window is untouched (KOSD-C-75).
+func TestRevokeAccount__EndsEveryWindowAndToken(t *testing.T) {
+	fixture := newFixture(t)
+	init := handshake(t, fixture, "browser-a", "owner", "files")
+	if _, _, err := fixture.host.Open(fixture.registry, "browser-a", "guest", "files"); err != nil {
+		t.Fatalf("open for the guest: %v", err)
+	}
+	fixture.host.RevokeAccount("owner")
+	if _, err := fixture.host.Authenticate(init.Token); !errors.Is(err, apphost.ErrTokenInvalid) {
+		t.Fatalf("token after the sign-out = %v, want %v", err, apphost.ErrTokenInvalid)
+	}
+	if windows := fixture.host.Windows("browser-a", "owner"); len(windows) != 0 {
+		t.Fatalf("owner windows after the sign-out = %+v, want none", windows)
+	}
+	// Another account keeps its own window.
+	if windows := fixture.host.Windows("browser-a", "guest"); len(windows) != 1 {
+		t.Fatalf("guest windows after the owner signed out = %+v, want the guest window untouched", windows)
+	}
+}
+
+// TestUse__RefusesAnInvalidTokenAndUndeclaredCapability checks the refusals a
+// capability use answers before the consent question: a window the host does not
+// hold is an invalid token, a name outside the fixed set is unknown, and a
+// capability the application never declared is undeclared (KOSD-C-75).
+func TestUse__RefusesAnInvalidTokenAndUndeclaredCapability(t *testing.T) {
+	fixture := newFixture(t)
+	loaded := apphost.Load([]apphost.Contribution{
+		contributionOf(t, "files-ext", "files", apphost.PhaseReady,
+			manifestWithPermissions(t, apphost.PermissionNotifications)),
+	}, apphost.ValidationOptions{})
+	fixture.registry = loaded
+	ctx := context.Background()
+	if _, err := fixture.host.Use(ctx, fixture.registry, "owner", "no-window", apphost.PermissionNotifications); !errors.Is(err, apphost.ErrTokenInvalid) {
+		t.Fatalf("use of an unknown window = %v, want %v", err, apphost.ErrTokenInvalid)
+	}
+	window, _, err := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := fixture.host.Handshake(ctx, fixture.registry, "owner", window.ID,
+		"https://files.apps.example.test", window.HandshakeNonce, readyMessage(t, window.ID), fixture.issuer); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	if _, err := fixture.host.Use(ctx, fixture.registry, "owner", window.ID, "camera"); !errors.Is(err, apphost.ErrPermissionUnknown) {
+		t.Fatalf("use of a permission outside the fixed set = %v, want %v", err, apphost.ErrPermissionUnknown)
+	}
+	if _, err := fixture.host.Use(ctx, fixture.registry, "owner", window.ID, apphost.PermissionClipboardRead); !errors.Is(err, apphost.ErrPermissionUndeclared) {
+		t.Fatalf("use of an undeclared capability = %v, want %v", err, apphost.ErrPermissionUndeclared)
+	}
+	// A window whose application went away refuses its capability use.
+	gone := apphost.Load(nil, apphost.ValidationOptions{})
+	if _, err := fixture.host.Use(ctx, gone, "owner", window.ID, apphost.PermissionNotifications); !errors.Is(err, apphost.ErrAppUnavailable) {
+		t.Fatalf("use against an uninstalled application = %v, want %v", err, apphost.ErrAppUnavailable)
+	}
+}
+
+// TestUseWithoutADeliveredToken__IsRefused checks the guard before the consent
+// question: a window that has not completed its handshake holds no token to bind a
+// capability use to, so the attempt is refused (KOSD-C-75).
+func TestUseWithoutADeliveredToken__IsRefused(t *testing.T) {
+	fixture := newFixture(t)
+	window, _, err := fixture.host.Open(fixture.registry, "browser-a", "owner", "files")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := fixture.host.Use(context.Background(), fixture.registry, "owner", window.ID,
+		apphost.PermissionNotifications); !errors.Is(err, apphost.ErrTokenInvalid) {
+		t.Fatalf("use before the handshake = %v, want %v", err, apphost.ErrTokenInvalid)
 	}
 }
