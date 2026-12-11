@@ -4,8 +4,10 @@
 #
 # 扩展包不经本文件安装。`make package` 写出包、摘要与 SystemComponent 对象，操作步骤如下：
 #   1. 把 dist/kos-dashboard-<version>.tar.gz 放到控制面所在节点的 /var/lib/kosd/packages；
-#   2. 应用本文件，BFF 与服务就绪；
-#   3. 应用 dist/kos-dashboard-systemcomponent.yaml，控制面装载声明、注册桌面表面。
+#   2. 应用本文件，等 Deployment 就绪，再按 docs/ops/deploy.md 的端口转发方式核对 GET /healthz；
+#   3. 应用 dist/kos-dashboard-systemcomponent.yaml 提交装载声明；扩展运行时缺少
+#      desktop-entry 控制器后端时组件停在 Degraded、桌面投影返回 capability_missing，
+#      不代表桌面可用。
 #
 # 两个 flag 的取值随发布形态而变，部署前按实际入口核对：
 #   - -console-origin 必须是浏览器访问控制台所用的 origin；应用入口不得与它相同。
