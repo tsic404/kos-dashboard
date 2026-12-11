@@ -91,15 +91,21 @@ type Config struct {
 	Now func() time.Time
 	// EventsLimit bounds the notification-centre read; zero reads the default.
 	EventsLimit int
+	// Account is the signed-in local account; the page answers only that
+	// account's own desktop entries, so another account's shortcuts never
+	// reach it (DASH-C-84). An empty account reads no entry.
+	Account string
 }
 
-// Client reads the desktop page through the control-plane API.
+// Client reads the desktop page and the account's own entries through the
+// control-plane API.
 type Client struct {
 	baseURL     *url.URL
 	token       string
 	client      *http.Client
 	now         func() time.Time
 	eventsLimit int
+	account     string
 }
 
 // New builds the desktop reader.
@@ -110,6 +116,7 @@ func New(config Config) *Client {
 		client:      config.HTTP,
 		now:         config.Now,
 		eventsLimit: config.EventsLimit,
+		account:     config.Account,
 	}
 	if client.client == nil {
 		client.client = &http.Client{Timeout: 30 * time.Second}
@@ -305,6 +312,9 @@ func (c *Client) Page(ctx context.Context) (Page, error) {
 	if failure != nil {
 		return Page{}, failure
 	}
+	// The desktop shows the caller's own entries: another account pinning the
+	// same instance leaves this account's page unchanged (DASH-C-84).
+	entries = c.ownEntries(entries)
 	applications, failure := c.list(ctx, "Application", v1beta1.GroupVersion.String())
 	if failure != nil {
 		return Page{}, failure
@@ -469,12 +479,21 @@ type listResponse struct {
 
 // list reads every object of one class, following the cursor the API returns.
 func (c *Client) list(ctx context.Context, kind, apiVersion string) ([]projection, *Failure) {
+	return c.listIn(ctx, kind, apiVersion, "")
+}
+
+// listIn reads every object of one class in one namespace; an empty namespace
+// reads every namespace the session can see.
+func (c *Client) listIn(ctx context.Context, kind, apiVersion, namespace string) ([]projection, *Failure) {
 	collected := make([]projection, 0)
 	cursor := ""
 	for range maxPages {
 		query := url.Values{}
 		query.Set("apiVersion", apiVersion)
 		query.Set("limit", fmt.Sprintf("%d", pageSize))
+		if namespace != "" {
+			query.Set("namespace", namespace)
+		}
 		if cursor != "" {
 			query.Set("continue", cursor)
 		}

@@ -62,12 +62,11 @@ const (
 	VisibilityOwner = "owner"
 )
 
-// The page actions the desktop page offers: control-plane writes on the entry
-// class and on the account's preference domain (C-22, C-27). Opening an entry
-// is not among them, because a window is browser state and writes nothing. The
-// shell fills {name} with the entry it acts on and {namespace} with that
-// entry's namespace; a create names its object in the body, so its path carries
-// no {name}.
+// The page actions the desktop page offers: writes on the account's own
+// entries and on its preference domain (C-22, C-27). Opening an entry is not
+// among them, because a window is browser state and writes nothing. The shell
+// fills {name} with the reference it acts on and {namespace} with that
+// reference's namespace.
 const (
 	// ActionAddEntry creates one desktop entry.
 	ActionAddEntry = "add-entry"
@@ -81,8 +80,15 @@ const (
 	ActionMarkNotificationsRead = "mark-notifications-read"
 )
 
+// ShortcutsPath is the browser route this product serves for the signed-in
+// account's own desktop entries of one instance (DASH-C-84). The front, not
+// the browser, decides the account a read is answered for.
+const ShortcutsPath = "/api/v1/desktop/shortcuts"
+
 // entryCollectionPath addresses the entry class for a create. The apiVersion
 // names the extension group and the namespace query is the entry's namespace.
+// The front stamps the owner from the session before the write leaves it
+// (DASH-C-82).
 func entryCollectionPath() string {
 	return "/api/v1/resources/" + EntryKind + "?apiVersion=" + APIGroup + "/" + EntryVersion +
 		"&namespace={namespace}"
@@ -146,7 +152,12 @@ func Declaration() extension.Declaration {
 			},
 			{
 				// C-59's default for an extension object class: the global
-				// Owner writes entries and every other role reads them.
+				// Owner writes entries and every other signed-in role reads
+				// them. Widening this class would grant every account that
+				// role the same write on every entry, and the platform's
+				// class-level grant cannot express "only your own"; the
+				// per-account rule is applied on the trusted write path
+				// instead (DASH-C-82, KOSD-C-104).
 				Contribution:  EntryKind,
 				ObjectWriters: []write.Role{write.RoleOwner},
 			},
@@ -208,6 +219,11 @@ func DesktopPage() extension.Page {
 			},
 		},
 		Actions: []extension.Action{
+			// Pinning and removing stay on the control-plane resource API;
+			// the front judges the owner from the session, so a write never
+			// names another account (DASH-C-82). Only the class's writer role
+			// is offered the write, so a refusal never reaches the shell as a
+			// working action.
 			{ID: ActionAddEntry, Method: http.MethodPost, Path: entryCollectionPath(),
 				RequiredRole: string(write.RoleOwner)},
 			{ID: ActionMoveEntry, Method: http.MethodPut, Path: entryObjectPath(),

@@ -95,6 +95,7 @@ make package   # 写出 dist/kos-dashboard-<version>.tar.gz、.digest 与 System
 | `POST /api/v1/auth/login` | 登录代理；令牌留在 BFF 的密封 Cookie 里，响应不回传令牌（KOSD-C-63） |
 | `POST /api/v1/auth/logout` | 退出代理并清除会话 Cookie |
 | `GET /api/v1/desktop` | 桌面页投影（DASH-C-52） |
+| `GET /api/v1/desktop/shortcuts?namespace=&application=` | 当前会话账号在该程序实例上的本人桌面条目：`items` 每项含条目标识 `id`、稳定实例引用 `instanceRef` 与显示名 `displayName`；两个参数都必填，账号取自会话、不接受代查。无本人条目答 `"items": []`（非 `null`）；实例不可见或不存在时不披露条目，同样答空集合；只有条目来源不可读时才保留控制面拒绝（DASH-C-84、DASH-AC-83） |
 | `GET /api/v1/stream` | 事件 SSE；读取失败时保留上次观测并标陈旧（KOSD-C-13、KOSD-C-64） |
 | `GET /api/v1/apps` | launcher 与 dock 共用的应用清单；只列已安装、清单有效的 `App`，同时给出被拒项与原因（DASH-C-30、KOSD-C-73） |
 | `GET /api/v1/apps/{id}` | 单个应用 |
@@ -127,6 +128,18 @@ make package   # 写出 dist/kos-dashboard-<version>.tar.gz、.digest 与 System
 | `/` | 浏览器入口与静态资产 |
 
 写请求需要 `X-CSRF-Token`，其值来自登录响应下发的 `kos_bff_csrf` Cookie。
+
+### 桌面条目的写入
+
+桌面条目不新增 BFF 路由：浏览器按 `DASH-C-82` 经控制面 API 提交 `POST/PUT/DELETE /api/v1/resources/DesktopEntry...`，BFF 在转发前判定并改写（`pkg/bff/shortcutwrites.go`）。守卫按 API 组与 kind 共同识别本产品类；`apiVersion` 按控制面同样的键与类型读取，缺失或无法确认时一律按本产品类处理，同名异组的其他扩展类才原样转发（不读取 dashboard 组、不改写归属、不注入版本条件）。
+
+- 归属：条目的 `spec.owner` 由 BFF 写成会话账号，报文体里的值被忽略；读接口也只返回该账号的条目。
+- 目标：固定只接受对当前会话可见的程序实例；改写与移除先读条目，属于他人的条目由 BFF 拒绝，404 不区分「不可见」与「不存在」。目标可见性取 `KOSD-C-59` 的会话可见实例，**不声称已消费 `KOSD-C-119` 的启动投影**：平台尚未提供该投影（跨仓已知限制，另行跟进），本节也不据此推断首次就绪。
+- 版本：改写与移除的生效条件（`If-Match`，或 PUT 体的 `metadata.resourceVersion`）必须等于刚读到的 `resourceVersion`；不匹配时 BFF 直接 409 且不提交，未带条件的请求补上该版本。读取之后条目又被改动时，由控制面答冲突，BFF 原样转发、不重试。
+- 结果：控制面的受理（`202` 与占位引用，`KOSD-C-105`）原样回传；受理不等于完成，条目只有出现在正式投影后才会被读接口返回。执行路径不可用时控制面答 `503 extension_write_unavailable`，BFF 不回退、不换身份重试（`KOSD-C-103`、`KOSD-C-104`）。「以安装实例独立执行身份提交」的同版运行证据依赖平台基线升级（本仓锁定的 kosd 早于 `pkg/writeexec`），**未在本版验证**。
+- 角色：条目类的写者按 C-59 默认是全局 Owner；类级授权无法表达「只写本人条目」，因此不再放宽到其他角色，本人限制由上面的受信写路径执行。
+- 集合写入：`POST /api/v1/plan-requests`、`POST /api/v1/apply-requests` 的 `objects` 里若含桌面条目，BFF 直接拒绝（该路径没有逐条的归属与目标判定）；不含桌面条目的集合写入不受影响。
+- 升级：本版本之前写入的条目没有 `spec.owner`。这类条目不进入任何账号的本人读取（含全局 Owner），BFF 也不本地拦下对它的写入：改写与移除照常带上 `If-Match` 交控制面按其自身规则裁定，报文体若指定了归属则被拒绝，BFF 不会把条目改成某个账号的。
 
 ## 测试
 

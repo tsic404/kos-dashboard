@@ -352,14 +352,26 @@ func (s *Server) appsOrRefuse(w http.ResponseWriter, r *http.Request, token stri
 	return registry, true
 }
 
-// accountOrRefuse resolves the account the app host scopes its state to.
+// accountOrRefuse resolves the account the app host scopes its state to. Only
+// the control plane's own 401 is answered as an ended session; a source that is
+// unavailable or answers something else keeps that answer, so a temporary
+// failure never logs the browser out or reads as "no account" (KOSD-C-12).
 func (s *Server) accountOrRefuse(w http.ResponseWriter, r *http.Request, token string) (string, bool) {
-	account, err := s.accountOf(r.Context(), token)
-	if err != nil {
-		writeFailure(w, http.StatusUnauthorized, "unauthenticated", "会话无效或已过期，请重新登录", "authorize")
-		return "", false
+	account, refusal := s.accountOf(r.Context(), token)
+	if refusal == nil {
+		return account, true
 	}
-	return account, true
+	switch {
+	case refusal.status == http.StatusUnauthorized:
+		writeFailure(w, http.StatusUnauthorized, "unauthenticated", "会话无效或已过期，请重新登录", "authorize")
+	case refusal.status == 0:
+		writeFailure(w, http.StatusBadGateway, "internal", "控制面会话读取失败："+refusal.err.Error(), "read")
+	case len(refusal.body) > 0:
+		writeControlPlaneRefusal(w, refusal.status, refusal.body)
+	default:
+		writeFailure(w, http.StatusBadGateway, "internal", "控制面会话读取没有给出账号", "read")
+	}
+	return "", false
 }
 
 // appsAndAccount resolves the registry and the account of one request, then
@@ -425,22 +437,35 @@ func (s *Server) frameAddress(entry apphost.Entry) (string, string) {
 	return signed, ""
 }
 
+// accountRefusal is one session read that did not resolve an account: the
+// control plane's answer when it refused, and the transport failure when it
+// could not be reached.
+type accountRefusal struct {
+	// status is the control plane's status; zero when it was unreachable.
+	status int
+	// body is the control plane's own envelope, forwarded unchanged.
+	body []byte
+	// err is the transport failure when status is zero.
+	err error
+}
+
 // accountOf resolves the signed-in account from the control plane's own session
 // read, so the app host scopes windows and grants to the account the control plane
-// vouches for (KOSD-C-63).
-func (s *Server) accountOf(ctx context.Context, token string) (string, error) {
+// vouches for (KOSD-C-63). A refusal keeps the control plane's status and
+// envelope, so the caller can tell an ended session from a source failure.
+func (s *Server) accountOf(ctx context.Context, token string) (string, *accountRefusal) {
 	status, _, payload, err := s.callWithToken(ctx, http.MethodGet, "/api/v1/auth/session", nil, token)
 	if err != nil {
-		return "", err
+		return "", &accountRefusal{err: err}
 	}
 	if status < 200 || status > 299 {
-		return "", errors.New("session read refused")
+		return "", &accountRefusal{status: status, body: payload}
 	}
 	var answer struct {
 		Username string `json:"username"`
 	}
 	if err := decodeJSON(payload, &answer); err != nil || answer.Username == "" {
-		return "", errors.New("session read carries no account")
+		return "", &accountRefusal{status: status}
 	}
 	return answer.Username, nil
 }

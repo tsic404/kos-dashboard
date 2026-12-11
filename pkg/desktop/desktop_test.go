@@ -105,14 +105,20 @@ func object(namespace, name string, spec, status map[string]any) map[string]any 
 	return built
 }
 
-// newClient builds a reader over one fake control plane.
+// newClient builds a reader over one fake control plane as alice.
 func newClient(t *testing.T, server *httptest.Server) *Client {
+	t.Helper()
+	return newClientAs(t, server, "alice")
+}
+
+// newClientAs builds a reader over one fake control plane as one account.
+func newClientAs(t *testing.T, server *httptest.Server, account string) *Client {
 	t.Helper()
 	base, err := url.Parse(server.URL)
 	if err != nil {
 		t.Fatalf("parse the API URL: %v", err)
 	}
-	return New(Config{BaseURL: base, Token: "session-token", Now: func() time.Time { return fixedNow }})
+	return New(Config{BaseURL: base, Token: "session-token", Now: func() time.Time { return fixedNow }, Account: account})
 }
 
 // itemOf finds one rendered item.
@@ -180,12 +186,12 @@ func TestPageListsTheFourSources(t *testing.T) {
 	entries := []read{
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow.Add(-time.Minute),
 			object: object("default", "media-desktop", map[string]any{
-				"application": "media", "displayName": "媒体库", "launch": "media-web", "visibility": "everyone", "order": 1,
+				"application": "media", "owner": "alice", "displayName": "媒体库", "launch": "media-web", "visibility": "everyone", "order": 1,
 			}, nil)},
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "broken-desktop"}, observedAt: fixedNow.Add(-time.Minute),
-			object: object("default", "broken-desktop", map[string]any{"application": "broken", "order": 2}, nil)},
+			object: object("default", "broken-desktop", map[string]any{"application": "broken", "owner": "alice", "order": 2}, nil)},
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "gone-desktop"}, observedAt: fixedNow.Add(-time.Minute),
-			object: object("default", "gone-desktop", map[string]any{"application": "gone", "order": 3}, nil)},
+			object: object("default", "gone-desktop", map[string]any{"application": "gone", "owner": "alice", "order": 3}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: fixedNow.Add(-time.Minute),
@@ -260,7 +266,7 @@ func TestPageListsTheFourSources(t *testing.T) {
 func TestUninstalledApplicationLeavesTheDesktop(t *testing.T) {
 	entries := []read{
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow,
-			object: object("default", "media-desktop", map[string]any{"application": "media"}, nil)},
+			object: object("default", "media-desktop", map[string]any{"application": "media", "owner": "alice"}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "other"}, observedAt: fixedNow,
@@ -336,8 +342,11 @@ func TestNotificationReadStateFollowsTheAccount(t *testing.T) {
 	if roles[dock.ActionMarkNotificationsRead] != "Member" {
 		t.Fatalf("read write role = %q, want Member: a Guest cannot write preferences", roles[dock.ActionMarkNotificationsRead])
 	}
+	// The class-level grant is C-59's default, the global Owner: it is the
+	// only grant the platform can express without letting one account write
+	// another's entry (DASH-C-82).
 	if roles[dock.ActionRemoveEntry] != "Owner" {
-		t.Fatalf("remove entry role = %q, want Owner: only the global Owner writes entries", roles[dock.ActionRemoveEntry])
+		t.Fatalf("remove entry role = %q, want Owner: only the class's writer role is offered the write", roles[dock.ActionRemoveEntry])
 	}
 }
 
@@ -399,7 +408,7 @@ func TestUnreadableReadStateCountsAsNothingRead(t *testing.T) {
 func TestReadStateFailureDegradesTheNotificationItem(t *testing.T) {
 	entries := []read{
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow,
-			object: object("default", "media-desktop", map[string]any{"application": "media"}, nil)},
+			object: object("default", "media-desktop", map[string]any{"application": "media", "owner": "alice"}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: fixedNow,
@@ -481,7 +490,7 @@ func TestStaleObservationMarksTheItem(t *testing.T) {
 	old := fixedNow.Add(-3 * time.Minute)
 	entries := []read{
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow,
-			object: object("default", "media-desktop", map[string]any{"application": "media"}, nil)},
+			object: object("default", "media-desktop", map[string]any{"application": "media", "owner": "alice"}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: old,
@@ -536,11 +545,11 @@ func TestPageProjection__KeepsEntryOrderAndCarriesNoPreference(t *testing.T) {
 	entries := []read{
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "second"}, observedAt: fixedNow.Add(-time.Minute),
 			object: object("default", "second", map[string]any{
-				"application": "files", "displayName": "第二", "visibility": "everyone", "order": 2,
+				"application": "files", "owner": "alice", "displayName": "第二", "visibility": "everyone", "order": 2,
 			}, nil)},
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "first"}, observedAt: fixedNow.Add(-time.Minute),
 			object: object("default", "first", map[string]any{
-				"application": "files", "displayName": "第一", "visibility": "everyone", "order": 1,
+				"application": "files", "owner": "alice", "displayName": "第一", "visibility": "everyone", "order": 1,
 			}, nil)},
 	}
 	applications := []read{

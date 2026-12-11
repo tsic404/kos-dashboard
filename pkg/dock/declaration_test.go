@@ -6,6 +6,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/extension"
+	"github.com/tsic404/kosd/pkg/write"
 
 	"github.com/tsic404/kos-dashboard/pkg/dock"
 )
@@ -47,5 +48,22 @@ func TestDeclaration__TargetsAFrameworkVersionTheKernelServes(t *testing.T) {
 	}
 	if constraint.Allows("2.0") {
 		t.Fatalf("range %q admits 2.0, want a 1.x target", declaration.FrameworkVersion)
+	}
+}
+
+// TestDeclaration__GrantsEntryWritesOnlyToTheClassWriter pins the class-level
+// grant to C-59's default. A class writer set covers a whole role, and the
+// platform's grant cannot narrow it to "only your own entry", so admitting
+// another role would let every account of that role write every entry
+// (DASH-C-82, KOSD-C-59).
+func TestDeclaration__GrantsEntryWritesOnlyToTheClassWriter(t *testing.T) {
+	var writers []write.Role
+	for _, permission := range dock.Declaration().Permissions {
+		if permission.Contribution == dock.EntryKind {
+			writers = permission.ObjectWriters
+		}
+	}
+	if !slices.Equal(writers, []write.Role{write.RoleOwner}) {
+		t.Fatalf("entry writers = %v, want the global Owner alone", writers)
 	}
 }
