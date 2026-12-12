@@ -2,7 +2,7 @@
 
 验收用例的可执行形式。目录名等于设计仓 `03-acceptance.md` 的用例编号，一个目录一个用例。
 
-设计依据：`tsic/kos-design@05bf60a`。用例共用 kosd 的验收装配包
+设计依据：`tsic/kos-design` 仓的 `kos-dashboard/`。用例共用 kosd 的验收装配包
 `github.com/tsic404/kosd/tests/acceptance/harness`：它启动一次性的 API server（envtest），
 安装内核对象类，并把控制面、账号表面与页面表面组合成浏览器要访问的那一个控制面。
 
