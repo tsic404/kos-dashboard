@@ -325,6 +325,52 @@ tbody tr:last-child td {
   margin: 0 0 0.6rem;
 }
 
+.rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.row {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.row-actions,
+.row-history {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.row .reason {
+  padding: 0;
+}
+
+.changes {
+  margin-top: 0.4rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.changes-header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.changes-header h3 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
 .read-state {
   min-width: 2.5rem;
   font-size: 0.75rem;
@@ -1261,6 +1307,14 @@ body {
 }
 
 /* Bottom taskbar */
+
+/* A page route leaves the page surface absolutely positioned, so the taskbar is
+   the shell's only in-flow child and must sit above the bottom edge instead of
+   stretching to fill the row and covering the page (DASH-C-22: the page must
+   appear once the extension is installed). */
+.shell > .dockbar {
+  align-self: end;
+}
 
 .dockbar {
   position: relative;

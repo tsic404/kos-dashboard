@@ -317,3 +317,76 @@ export function openSessionFor(app, options = {}) {
     isNew: answer.isNew,
   };
 }
+
+// installedActions are the four page actions the app-center read admits to
+// Owner and Member; Guest receives none (KOSD-C-53, APPSTORE-C-84).
+export const installedActions = [
+  { id: "install", entry: { method: "POST", path: "/api/v1/resources/Application" } },
+  { id: "upgrade", entry: { method: "PUT", path: "/api/v1/resources/Application" } },
+  { id: "rollback", entry: { method: "POST", path: "/api/v1/action-requests" } },
+  { id: "uninstall", entry: { method: "DELETE", path: "/api/v1/resources/Application" } },
+];
+
+// instanceRow is one installed application as the app-center page serves it:
+// the record fields the program-management row shows, the per-instance link
+// group only a writable row carries, and the row's own write judgement
+// (KOSD-C-53, APPSTORE-C-84). entry replaces the row's write entry so a case
+// can name a target-specific route.
+export function instanceRow({
+  name = "notes",
+  namespace = "apps",
+  writable = true,
+  reason = "",
+  links = true,
+  entry = null,
+} = {}) {
+  const value = {
+    namespace,
+    name,
+    definition: "notes",
+    phase: "Ready",
+    health: "Healthy",
+    currentDigest: "sha256:notes-one",
+    currentVersion: "1.0.0",
+    previousDigest: "sha256:notes-zero",
+    previousVersion: "0.9.0",
+    update: { available: true, version: "2.0.0", digest: "sha256:notes-two" },
+  };
+  if (links) {
+    value.links = {
+      rollbackPreflight: `/api/v1/instances/${namespace}/${name}/rollback-preflight`,
+      uninstallPreflight: `/api/v1/instances/${namespace}/${name}/uninstall-preflight`,
+      changes: `/api/v1/instances/${namespace}/${name}/changes`,
+    };
+  }
+  const row = { value, writable };
+  if (writable) row.entry = entry || { method: "PUT", path: "/api/v1/resources/Application" };
+  else if (reason) row.reason = reason;
+  return row;
+}
+
+// installedPage is the app-center page projection: the actions the read admits
+// and the installed item judged row by row. rows=null omits the row collection,
+// which is how a zero-row read keeps the row semantics; itemReason states why
+// the item offers no writable row.
+export function installedPage({ actions = installedActions, rows = [instanceRow()], itemReason = "" } = {}) {
+  const item = {
+    id: "installed",
+    label: "已安装应用",
+    source: "computed",
+    rowWise: true,
+    observedAt: "2026-12-16T19:20:00Z",
+    stale: false,
+  };
+  if (rows !== null) item.rows = rows;
+  if (itemReason) item.reason = itemReason;
+  return {
+    id: "app-center",
+    title: "应用中心",
+    location: "panel",
+    readOnly: false,
+    sources: ["computed"],
+    items: [item],
+    actions,
+  };
+}

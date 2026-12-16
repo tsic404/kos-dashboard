@@ -46,15 +46,16 @@ export function roleAllows(sessionRole, requiredRole) {
 }
 
 // access is what one page render knows about the caller: the actions the page
-// declared, the session's role, whether the page is read-only and the action
-// being submitted right now.
-function accessOf(page, session, pending = "") {
+// declared, the session's role, whether the page is read-only, the action being
+// submitted right now and the row whose history is being read.
+function accessOf(page, session, pending = "", changes = null) {
   return {
     actions: Array.isArray(page.actions) ? page.actions : [],
     role: session && session.role ? session.role : "",
     readOnly: Boolean(page && page.readOnly),
     pending: pending || "",
     busy: Boolean(pending),
+    changes: changes || null,
   };
 }
 
@@ -250,9 +251,9 @@ function renderWallpaper() {
 function renderPageSurface(state, pages) {
   const { pageId, page, session, error } = state;
   const isListed = pages.some((entry) => entry.id === pageId);
-  const pendingAction = state.pending && state.pending.pageId === pageId ? state.pending.actionId : "";
+  const pendingKey = state.pending && state.pending.pageId === pageId ? state.pending.key : "";
   let body = "";
-  if (page) body = renderPage(page, session, pendingAction);
+  if (page) body = renderPage(page, session, pendingKey, state.changes);
   else if (!error) body = isListed ? `<p class="loading" data-state="loading">正在读取页面…</p>` : renderNoPages();
   const content =
     (state.answer ? renderActionAnswer(state.answer) : "") + (error ? renderFailure(error) : "") + body;
@@ -381,8 +382,8 @@ function renderNoPages() {
 // renderPage renders one page: its declared items with their sources, its
 // read-only notice and the banner the shell shows above it. Only actions the
 // session role may submit get an entry (KOSD-C-59).
-export function renderPage(page, session, pending = "") {
-  const access = accessOf(page, session, pending);
+export function renderPage(page, session, pending = "", changes = null) {
+  const access = accessOf(page, session, pending, changes);
   const items = (page.items || []).map((item) => renderItem(item, access)).join("");
   const sources = Array.isArray(page.sources) ? page.sources : [];
   const declared = [
@@ -422,6 +423,7 @@ export function renderItem(item, access = { actions: [], role: "" }) {
   const observed = item.observedAt
     ? `<span class="observed">观测于 ${escapeHtml(formatTime(item.observedAt))}</span>`
     : "";
+  const reason = itemReason(item);
   return `
 <section class="item" data-item="${escapeHtml(item.id)}" data-source="${escapeHtml(item.source)}">
   <header class="item-header">
@@ -432,16 +434,30 @@ export function renderItem(item, access = { actions: [], role: "" }) {
   </header>
   <div class="value">${renderItemValue(item, access)}</div>
   ${renderItemAction(item, access)}
-  ${item.reason ? `<p class="reason">${escapeHtml(item.reason)}</p>` : ""}
+  ${reason ? `<p class="reason">${escapeHtml(reason)}</p>` : ""}
 </section>`;
+}
+
+// itemReason states why an item offers nothing: the projection's own reason,
+// or KOSD-C-53's no-writable-row statement when a row-wise item carries no row.
+function itemReason(item) {
+  const declared = item.reason || "";
+  if (declared) return declared;
+  const rows = Array.isArray(item.rows) ? item.rows : [];
+  return item.rowWise && rows.length === 0 ? REASON_NO_WRITABLE_ROW : "";
 }
 
 // ITEM_ACTIONS_OWNED names the items whose renderer already offers the item's
 // modification entry; the generic control is not repeated for them.
 const ITEM_ACTIONS_OWNED = new Set(["entries", "notifications"]);
 
+// REASON_NO_WRITABLE_ROW states why a row-wise item shows no row: no target the
+// session may write was delivered (KOSD-C-53).
+const REASON_NO_WRITABLE_ROW = "该会话没有可写的行";
 // METHOD_LABELS name a generic modification entry by the write it submits.
-const METHOD_LABELS = { POST: "新建", DELETE: "删除" };
+const METHOD_LABELS = { POST: "新建", PUT: "更新", DELETE: "删除" };
+// DEFAULT_ACTION_LABEL names a modification entry whose write method has no
+// label of its own, so an unlisted method still renders a control.
 const DEFAULT_ACTION_LABEL = "修改";
 // REASON_UNRESOLVED states why an entry whose reference the projection cannot
 // complete keeps its control disabled instead of sending a half-built request.
@@ -454,12 +470,14 @@ const REASON_NO_RECORDS = "当前没有可修改的对象";
 const REASON_NO_NAME = "对象缺少名称，无法定位";
 
 // renderItemAction renders the modification entry of one item that no dedicated
-// renderer covers (DASH-C-22, KOSD-C-53). A create writes the collection, so its
-// control exists even when the item lists nothing; an entry naming an object is
-// offered once per record. A reference the projection cannot complete keeps its
-// control disabled and states why, so an entry never vanishes silently.
+// renderer covers (DASH-C-22, KOSD-C-53). A row-wise item's entry travels on
+// its rows, so its control is never synthesized from the page's actions here;
+// a create writes the collection, so its control exists even when the item
+// lists nothing; an entry naming an object is offered once per record. A
+// reference the projection cannot complete keeps its control disabled and
+// states why, so an entry never vanishes silently.
 function renderItemAction(item, access) {
-  if (ITEM_ACTIONS_OWNED.has(item.id)) return "";
+  if (item.rowWise || ITEM_ACTIONS_OWNED.has(item.id)) return "";
   if (!permits(access, item.action)) return "";
   const action = actionOf(access, item.action) || {};
   const entry = action.entry || item.entry || null;
@@ -537,7 +555,11 @@ function renderActionButton(actionId, label, access, target = {}) {
   return `<button type="button" data-action-id="${escapeHtml(actionId)}"${attributes}${state}>${escapeHtml(text)}</button>`;
 }
 
+// renderItemValue renders one item's value: the dedicated renderers for the
+// first-party items, a row list for a row-wise item, and the generic shape
+// renderer otherwise (KOSD-C-53).
 function renderItemValue(item, access) {
+  if (item.rowWise) return renderRows(item, access);
   switch (item.id) {
     case "entries":
       return renderEntries(item, access);
@@ -553,6 +575,157 @@ function renderItemValue(item, access) {
       }
       return renderValue(item.value);
   }
+}
+
+// renderRows renders one row-wise item's rows (KOSD-C-53). A zero-length row
+// collection is the item's own read-only statement, so it renders no list; the
+// item's reason is what the page shows instead.
+function renderRows(item, access) {
+  const rows = Array.isArray(item.rows) ? item.rows : [];
+  if (rows.length === 0) return "";
+  return `<ul class="rows">${rows.map((row, index) => renderRow(item, row, index, access)).join("")}</ul>`;
+}
+
+// rowValueOf reads one row's record; a row the domain projected as anything
+// else carries no fields.
+function rowValueOf(row) {
+  return row && row.value && typeof row.value === "object" && !Array.isArray(row.value) ? row.value : {};
+}
+
+// rowIdentityOf names one row by the record fields the shell addresses: a row
+// entry fills its reference from them and the history read is addressed by them
+// (KOSD-C-53, APPSTORE-C-84).
+function rowIdentityOf(row) {
+  const value = rowValueOf(row);
+  return {
+    name: typeof value.name === "string" ? value.name : "",
+    namespace: typeof value.namespace === "string" ? value.namespace : "",
+  };
+}
+
+// rowPreflights are the preflight controls a writable row carries inside its
+// link group (APPSTORE-C-84). The group is written row-only, so a row the
+// session may write is where the controls exist; a row without the group
+// offers none.
+const ROW_PREFLIGHTS = [
+  ["rollbackPreflight", "回滚预检"],
+  ["uninstallPreflight", "卸载预检"],
+];
+
+// renderRow renders one row: its record fields, the write its own entry
+// submits and, for a row the session may not write, the reason it carries.
+function renderRow(item, row, index, access) {
+  const rowKey = `row:${item.id}:${index}`;
+  const identity = rowIdentityOf(row);
+  const controls = row && row.writable ? renderRowControls(row, rowKey, identity, access) : "";
+  const reason = row && !row.writable && row.reason
+    ? `<p class="reason" data-row-reason="${escapeHtml(rowKey)}">${escapeHtml(row.reason)}</p>`
+    : "";
+  return `<li class="row" data-row="${escapeHtml(rowKey)}" data-writable="${Boolean(row && row.writable)}">
+  ${renderRowValue(rowValueOf(row))}
+  ${controls}
+  ${reason}
+  ${renderRowHistory(item, index, identity, access)}
+</li>`;
+}
+
+// renderRowValue renders a row's fields. The link group the domain sends only
+// on a writable row is navigation the shell reaches through the row's entry and
+// the history read, not a field to display (KOSD-C-53).
+function renderRowValue(value) {
+  const fields = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "links"));
+  return renderValue(fields);
+}
+
+// renderRowControls renders the controls a writable row offers: its own write
+// entry and the preflights its link group names (KOSD-C-53, APPSTORE-C-84).
+// The page's generic routes never supply a row entry.
+function renderRowControls(row, rowKey, identity, access) {
+  const buttons = [];
+  let note = "";
+  if (row.entry && row.entry.path) {
+    const blocked = isUnresolved(String(row.entry.path), identity);
+    if (blocked) note = `<p class="reason" data-row-reason="${escapeHtml(rowKey)}">${escapeHtml(REASON_UNRESOLVED)}</p>`;
+    buttons.push(
+      renderRowButton(
+        `${rowKey}:entry`,
+        METHOD_LABELS[String(row.entry.method).toUpperCase()] || DEFAULT_ACTION_LABEL,
+        row.entry,
+        identity,
+        access,
+        blocked,
+      ),
+    );
+  }
+  const links = rowValueOf(row).links;
+  if (links && typeof links === "object") {
+    for (const [link, label] of ROW_PREFLIGHTS) {
+      const path = links[link];
+      if (typeof path !== "string" || path === "") continue;
+      buttons.push(renderRowButton(`${rowKey}:${link}`, label, { method: "POST", path }, identity, access, false));
+    }
+  }
+  if (buttons.length === 0) return note;
+  return `<div class="row-actions" data-row-actions="${escapeHtml(rowKey)}">${buttons.join("")}</div>${note}`;
+}
+
+// renderRowButton renders one control a writable row offers. The control carries
+// the entry it submits and the row's identity, so the shell sends the row's own
+// write rather than a page route (KOSD-C-53).
+function renderRowButton(key, label, entry, identity, access, blocked) {
+  const pending = Boolean(access && access.pending === key);
+  const busy = Boolean(access && access.busy);
+  const state = blocked ? ' disabled data-blocked="true"' : busy ? ` disabled${pending ? ' data-pending="true"' : ""}` : "";
+  const attributes = [
+    ` data-row-key="${escapeHtml(key)}"`,
+    ` data-row-method="${escapeHtml(entry.method || "")}"`,
+    ` data-row-path="${escapeHtml(entry.path)}"`,
+    identity.name ? ` data-name="${escapeHtml(identity.name)}"` : "",
+    identity.namespace ? ` data-namespace="${escapeHtml(identity.namespace)}"` : "",
+  ].join("");
+  const text = pending ? "正在提交…" : label;
+  return `<button type="button"${attributes}${state}>${escapeHtml(text)}</button>`;
+}
+
+// changesForRow reports whether the history the page holds belongs to this
+// row: the item and index name the row, and the recorded instance identity
+// keeps a row that reused its index from showing another instance's record
+// (APPSTORE-C-84).
+function changesForRow(changes, key, identity) {
+  if (!changes || changes.key !== key || !changes.identity) return false;
+  return changes.identity.name === identity.name && changes.identity.namespace === identity.namespace;
+}
+
+// renderRowHistory renders a row's history entry (APPSTORE-C-84). The read is
+// granted by the instance read right and addressed by the row's own namespace
+// and name, so it is offered on every readable row and never depends on the
+// row's write links or the page's actions.
+function renderRowHistory(item, index, identity, access) {
+  const key = `changes:${item.id}:${index}`;
+  if (identity.name === "" || identity.namespace === "") return "";
+  const held = access && access.changes ? access.changes : null;
+  const changes = changesForRow(held, key, identity) ? held : null;
+  const reading = Boolean(changes && changes.pending);
+  const button = `<button type="button" data-changes="${escapeHtml(key)}" data-name="${escapeHtml(identity.name)}" data-namespace="${escapeHtml(identity.namespace)}"${
+    reading ? " disabled" : ""
+  }>${reading ? "正在读取变更记录…" : "查看变更记录"}</button>`;
+  return `<div class="row-history" data-changes-key="${escapeHtml(key)}">${button}${renderChangesResult(changes, key)}</div>`;
+}
+
+// renderChangesResult renders the history a row's entry read, or the reason the
+// read failed; the row keeps its own fields either way (APPSTORE-C-84).
+function renderChangesResult(changes, key) {
+  if (!changes || changes.key !== key || changes.pending) return "";
+  if (changes.failure) return renderFailure(changes.failure);
+  const answer = changes.answer || {};
+  const items = Array.isArray(answer.items) ? answer.items : [];
+  const observed = answer.observedAt
+    ? `<span class="observed">观测于 ${escapeHtml(formatTime(answer.observedAt))}</span>`
+    : "";
+  return `<section class="changes" data-changes-state="read">
+  <header class="changes-header"><h3>变更记录</h3>${observed}</header>
+  ${items.length === 0 ? `<p class="empty">暂无变更记录</p>` : renderTable(items)}
+</section>`;
 }
 
 // renderEntries renders the desktop entries with the application they point
