@@ -109,6 +109,9 @@ export function createApp({
     surfaceError: null,
     pending: null,
     answer: null,
+    // changes is the one instance history the page is showing, keyed by the row
+    // that asked for it (APPSTORE-C-84).
+    changes: null,
     // The tray's panel, its last read of the notification centre and the
     // appearance the browser shows (DASH-C-79, DASH-C-81).
     trayOpen: false,
@@ -281,6 +284,7 @@ export function createApp({
     state.error = null;
     state.page = null;
     state.answer = null;
+    state.changes = null;
     if (!findPage(state.registry, pageId)) {
       state.error = pageNotFound();
       render();
@@ -347,6 +351,7 @@ export function createApp({
     state.surfaceError = null;
     state.pending = null;
     state.answer = null;
+    state.changes = null;
     state.trayOpen = false;
     state.trayCenter = null;
     state.trayError = null;
@@ -1232,23 +1237,47 @@ export function createApp({
     if (!page) return;
     if (state.pending && state.pending.pageId === page.id) return;
     if (page.readOnly) {
-      state.error = new Failure(400, {
-        error: { code: "action_unavailable", message: "只读页面不提供写操作", stage: "validate" },
-      });
+      state.error = refusal("只读页面不提供写操作");
       render();
       return;
     }
     const action = (page.actions || []).find((candidate) => candidate.id === actionId);
     if (!action || !action.entry) {
-      state.error = new Failure(400, {
-        error: { code: "action_unavailable", message: "页面没有声明该动作", stage: "validate" },
-      });
+      state.error = refusal("页面没有声明该动作");
       render();
       return;
     }
+    return submitEntry(action.entry, target, actionId);
+  }
+
+  // submitRowEntry submits the write one row carries (KOSD-C-53): the row's own
+  // entry names it and the row's identity fills its reference. A page action's
+  // generic route never stands in for a row entry.
+  async function submitRowEntry(entry, target = {}, key = "") {
+    const page = state.page;
+    if (!page) return;
+    if (state.pending && state.pending.pageId === page.id) return;
+    if (page.readOnly) {
+      state.error = refusal("只读页面不提供写操作");
+      render();
+      return;
+    }
+    if (!entry || !entry.path) {
+      state.error = refusal("该行没有声明写入入口");
+      render();
+      return;
+    }
+    return submitEntry(entry, target, key || entry.path);
+  }
+
+  // submitEntry sends one declared entry. The ticket names the page it belongs
+  // to: a navigation during the write neither inherits the busy state nor loses
+  // the answer it produced.
+  async function submitEntry(entry, target, key) {
+    const page = state.page;
     let path = "";
     try {
-      path = fillPath(action.entry.path, target);
+      path = fillPath(entry.path, target);
     } catch (failure) {
       state.error = failure;
       render();
@@ -1256,16 +1285,14 @@ export function createApp({
     }
     state.error = null;
     state.answer = null;
-    // The ticket names the page it belongs to: a navigation during the write
-    // neither inherits the busy state nor loses the answer it produced.
-    const ticket = { pageId: page.id, actionId };
+    const ticket = { pageId: page.id, key };
     state.pending = ticket;
     render();
     let answer = null;
     try {
       // The entry's body travels verbatim: the page declares the write,
       // including the watermark a mark-read carries (DASH-C-22, DASH-C-27).
-      answer = await api.write(action.entry.method, path, action.entry.body);
+      answer = await api.write(entry.method, path, entry.body);
     } catch (failure) {
       if (state.pending === ticket) state.pending = null;
       // A refusal belongs to the page that submitted it: a navigation during
@@ -1281,9 +1308,64 @@ export function createApp({
       return;
     }
     if (answer && answer.accepted) {
-      state.answer = { actionId, idempotent: Boolean(answer.idempotent), ref: answer.ref || null };
+      state.answer = { actionId: key, idempotent: Boolean(answer.idempotent), ref: answer.ref || null };
     }
     await refresh(page.id);
+  }
+
+  // refusal states why a submit was not sent, in the control-plane envelope a
+  // page failure already reads (KOSD-C-12).
+  function refusal(message) {
+    return new Failure(400, { error: { code: "action_unavailable", message, stage: "validate" } });
+  }
+
+  // readChanges reads one instance's history from the row that offered the
+  // entry (APPSTORE-C-84). The row's own namespace and name address the read,
+  // so a row the session may only read still reaches it; the page's links and
+  // actions are not consulted (KOSD-C-53). Each request carries a ticket: a
+  // response that arrives after a newer request or a page change is dropped, so
+  // a late read neither overwrites the result the user is looking at nor
+  // renders on a row that reused its index.
+  async function readChanges(key, name, namespace) {
+    const page = state.page;
+    if (!page || !state.session) return;
+    const current = state.changes;
+    if (current && current.pending && current.pageId === page.id && current.key === key) return;
+    const path = changesPath(name, namespace);
+    if (path === "") return;
+    const ticket = { pageId: page.id, key };
+    const changes = {
+      key,
+      pageId: page.id,
+      identity: { name, namespace },
+      ticket,
+      pending: true,
+      answer: null,
+      failure: null,
+    };
+    state.changes = changes;
+    render();
+    try {
+      const answer = await api.get(path);
+      if (!isCurrentChanges(ticket)) return;
+      state.changes = { ...changes, pending: false, answer };
+    } catch (failure) {
+      if (!isCurrentChanges(ticket)) return;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      state.changes = { ...changes, pending: false, answer: null, failure };
+    }
+    render();
+  }
+
+  // isCurrentChanges reports whether one read's ticket still names the history
+  // the page shows; an answer for a superseded read must not commit.
+  function isCurrentChanges(ticket) {
+    const current = state.changes;
+    return Boolean(current && current.ticket === ticket);
   }
 
   // retry repeats the step that failed: the session, the surfaces or the page.
@@ -1311,6 +1393,28 @@ export function createApp({
         name: action.getAttribute("data-name") || "",
         namespace: action.getAttribute("data-namespace") || "",
       });
+    }
+    const rowEntry = closest(event.target, "data-row-path");
+    if (rowEntry) {
+      return submitRowEntry(
+        {
+          method: rowEntry.getAttribute("data-row-method") || "",
+          path: rowEntry.getAttribute("data-row-path") || "",
+        },
+        {
+          name: rowEntry.getAttribute("data-name") || "",
+          namespace: rowEntry.getAttribute("data-namespace") || "",
+        },
+        rowEntry.getAttribute("data-row-key") || "",
+      );
+    }
+    const history = closest(event.target, "data-changes");
+    if (history) {
+      return readChanges(
+        history.getAttribute("data-changes") || "",
+        history.getAttribute("data-name") || "",
+        history.getAttribute("data-namespace") || "",
+      );
     }
     const opener = closest(event.target, "data-open-app");
     if (opener) {
@@ -1520,6 +1624,14 @@ export function deepLinkPathOf(location) {
   if (pathname === "" || pathname === "/" || pathname === "/index.html") return "";
   if (/\.[a-z0-9]+$/i.test(pathname)) return "";
   return pathname;
+}
+
+// changesPath names the per-instance history read (APPSTORE-C-84). The row's
+// own namespace and name address it, so the read never depends on the row's
+// write links or the page's actions; an identity the row lacks names no read.
+export function changesPath(name, namespace) {
+  if (!name || !namespace) return "";
+  return `/api/v1/instances/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/changes`;
 }
 
 // fillPath fills the object reference an action declares. A path that still
