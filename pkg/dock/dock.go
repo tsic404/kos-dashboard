@@ -108,6 +108,23 @@ func notificationReadPath() string {
 	return "/api/v1/preferences/" + Identifier + "/" + PreferenceRead
 }
 
+// ControllerImage is the digest-pinned image the installation runs for the
+// desktop entry controller (KOSD-C-106). The release build supplies it through
+// the packer's -controller-image flag; the source tree carries none, so a
+// package packed without it declares no runtime and the control plane reports
+// ControllerRuntimeMissing instead of starting an image nobody approved.
+var ControllerImage string
+
+// controllerRuntime declares the independent backend only when an image was
+// injected; without one the declaration keeps the omitted form that reports
+// ControllerRuntimeMissing (KOSD-C-106, KOSD-C-110).
+func controllerRuntime() *extension.ControllerRuntime {
+	if ControllerImage == "" {
+		return nil
+	}
+	return &extension.ControllerRuntime{Image: ControllerImage}
+}
+
 // Declaration is the kos-dashboard package (C-18): the entry class, the desktop
 // page and the preference domains the page writes.
 func Declaration() extension.Declaration {
@@ -131,9 +148,14 @@ func Declaration() extension.Declaration {
 				// The lifecycle controller writes this package's class alone
 				// (C-20): it removes the entries of an application that is
 				// going away and keeps an installed application's entries.
-				ID:      EntryControllerID,
-				Manages: []extension.GroupKind{{Group: APIGroup, Kind: EntryKind}},
-				Scope:   extension.WriteScope{Groups: []string{APIGroup}},
+				// Application changes trigger a round so an uninstall reaches
+				// its entries without waiting for an entry change (KOSD-C-78,
+				// KOSD-C-79, DASH-C-30); observation grants no write.
+				ID:       EntryControllerID,
+				Manages:  []extension.GroupKind{{Group: APIGroup, Kind: EntryKind}},
+				Observes: []extension.GroupKind{{Group: api.Group, Kind: ApplicationKind}},
+				Scope:    extension.WriteScope{Groups: []string{APIGroup}},
+				Runtime:  controllerRuntime(),
 			}},
 			Pages: []extension.Page{DesktopPage()},
 			Preferences: []extension.PreferenceSchema{

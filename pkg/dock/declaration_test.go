@@ -67,3 +67,56 @@ func TestDeclaration__GrantsEntryWritesOnlyToTheClassWriter(t *testing.T) {
 		t.Fatalf("entry writers = %v, want the global Owner alone", writers)
 	}
 }
+
+// TestDeclaration__InjectsTheDigestPinnedControllerImage pins the runtime
+// declaration the installation launches: the release build supplies the
+// digest-pinned image, and the controller contribution carries it as
+// runtime.image (KOSD-C-106).
+func TestDeclaration__InjectsTheDigestPinnedControllerImage(t *testing.T) {
+	image := "registry.example.test/kos-dashboard-controller@sha256:" +
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	previous := dock.ControllerImage
+	dock.ControllerImage = image
+	t.Cleanup(func() { dock.ControllerImage = previous })
+
+	controllers := dock.Declaration().Contributions.Controllers
+	if len(controllers) != 1 {
+		t.Fatalf("declared controllers = %+v, want the entry lifecycle controller", controllers)
+	}
+	if controllers[0].Runtime == nil || controllers[0].Runtime.Image != image {
+		t.Fatalf("controller runtime = %+v, want image %s", controllers[0].Runtime, image)
+	}
+}
+
+// TestDeclaration__OmitsTheRuntimeWithoutAnInjectedImage pins the missing
+// form: without an image the declaration names no runtime, so the control
+// plane reports ControllerRuntimeMissing instead of starting an unapproved
+// image (KOSD-C-106, KOSD-C-110).
+func TestDeclaration__OmitsTheRuntimeWithoutAnInjectedImage(t *testing.T) {
+	previous := dock.ControllerImage
+	dock.ControllerImage = ""
+	t.Cleanup(func() { dock.ControllerImage = previous })
+
+	controllers := dock.Declaration().Contributions.Controllers
+	if len(controllers) != 1 {
+		t.Fatalf("declared controllers = %+v, want the entry lifecycle controller", controllers)
+	}
+	if controllers[0].Runtime != nil {
+		t.Fatalf("controller runtime = %+v, want the omitted declaration", controllers[0].Runtime)
+	}
+}
+
+// TestDeclaration__ObservesApplicationChangesForEntryCleanup pins the
+// observation set that triggers the controller when an application changes:
+// an uninstall reaches its entries without waiting for an entry change
+// (KOSD-C-78, KOSD-C-79, DASH-C-30).
+func TestDeclaration__ObservesApplicationChangesForEntryCleanup(t *testing.T) {
+	controllers := dock.Declaration().Contributions.Controllers
+	if len(controllers) != 1 {
+		t.Fatalf("declared controllers = %+v, want the entry lifecycle controller", controllers)
+	}
+	want := []extension.GroupKind{{Group: api.Group, Kind: dock.ApplicationKind}}
+	if !slices.Equal(controllers[0].Observes, want) {
+		t.Fatalf("controller observes = %+v, want %+v", controllers[0].Observes, want)
+	}
+}

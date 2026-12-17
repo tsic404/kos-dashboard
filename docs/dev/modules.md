@@ -5,19 +5,23 @@
 | 包 | 职责 |
 |---|---|
 | `pkg/dock` | 桌面条目对象类（DASH-C-30）、桌面页声明（DASH-C-52）、dock 偏好域（DASH-C-27）、条目生命周期控制器（KOSD-C-19/20） |
+| `pkg/backend` | 控制器后端：mTLS 私有端点的 `/readyz` 与 `/reconcile`、串行轮次、原生 dynamic 客户端与声明写范围组装（KOSD-C-106 至 KOSD-C-109） |
 | `pkg/wm` | 窗口管理器：状态机、会话窗口集合、几何、z-order、焦点、吸附、工作区与多显示器（DASH-C-74）；布局记录 seam 与迁移的尺寸/布局编解码（DASH-C-27） |
 | `pkg/desktop` | 桌面页投影：条目、已安装应用、最近使用与通知中心，逐项带来源（KOSD-C-53） |
 | `pkg/apphost` | 窗口应用：`App` 清单装载与校验（KOSD-C-73）、launcher/dock 共用清单、窗口实例与短期应用令牌、`ready` 握手、权限确认与撤销、审计（KOSD-C-75、KOSD-C-14）、资产地址签名与同摘要子资源授权 |
 | `pkg/bff` | 会话引导与登录代理、控制面 API 代理与错误包络、事件 SSE、CSRF/CSP、应用宿主路由、静态资产 |
 | `pkg/bff/assets/shell` | 浏览器外壳：启动、路由、错误边界、页面注册表导航、桌面页渲染、事件流、dock 与 launcher 界面、应用窗口挂载与 `ready` 握手调用 |
 | `cmd/kos-dashboard` | BFF 进程入口 |
+| `cmd/package` | 扩展包与系统组件打包入口，`-controller-image` 注入 digest 固定的控制器镜像 |
+| `cmd/kos-dashboard-controller` | 桌面条目控制器独立后端进程入口 |
 
 ### 条目控制器的宿主契约
 
-控制器以库形式交付（`dock.NewController`），由运行时宿主注册与投递：
+条目控制器作为独立后端运行（KOSD-C-106 至 KOSD-C-110），不由 BFF 或控制面进程承载：
 
-- 宿主按声明的 `scope` 注册 `desktop-entry`（`extension.ControllerSet.Register`），并把控制器 `ReadScope` 声明的内核 kind（`Application`）的调和请求投给它。声明本身只列本扩展的对象类，观察集的声明式表达由框架侧补足。
-- 组件激活时先调用 `Sync`：它扫描存储中的条目，删掉所属应用已卸载的条目，然后才对外提供条目类。
+- 包声明 `desktop-entry` 控制器、管理的 `DesktopEntry`、观察的内核 `Application` 与 `runtime.image`；镜像 digest 在打包时由 `cmd/package -controller-image`（或 `make package CONTROLLER_IMAGE=...`）注入 `dock.ControllerImage`。未注入时声明不含 `runtime`，控制面报 `ControllerRuntimeMissing`。
+- 同集群发行安装按声明启动工作负载、专用身份与 Service，经 mTLS 私有 HTTPS 8443 投递。`pkg/backend` 实现 `GET /readyz` 与 `POST /reconcile`（`{group,resource,namespace,name}`），同一控制器串行执行轮次；`BuildWithClient` 用原生 dynamic 客户端和声明写范围组装 `dock.Controller`。
+- 触发来自管理的条目类与观察的内核 `Application`（KOSD-C-78、KOSD-C-79）：条目调和注册 `spec.applicationRef` 声明式引用并维护 `Reconciled`；应用删除或进入卸载时移除其条目，应用未就绪时保留条目并给出原因（DASH-C-30、ADR-026）。
 - 控制器只写 `desktop.kos.tsic.top` 组的对象；内核对象与其他扩展的对象只读。
 
 ## 浏览器外壳
