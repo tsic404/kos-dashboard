@@ -390,3 +390,138 @@ export function installedPage({ actions = installedActions, rows = [instanceRow(
     actions,
   };
 }
+
+// objectRef is one object reference the control-plane plans carry.
+export function objectRef(kind, namespace, name, group = "kos.tsic.top", version = "v1beta1") {
+  return { group, version, kind, namespace, name };
+}
+
+// rollbackPreview is the answer of POST …/rollback-preflight (KOSD-C-120).
+export function rollbackPreview({
+  target = {
+    definitionDigest: "sha256:notes-zero",
+    renderDigest: "sha256:render-zero",
+    specDigest: "sha256:spec-zero",
+    manifests: 3,
+    volumes: ["data"],
+    configFields: ["tier", "replicas"],
+  },
+  baseline = "sha256:notes-one",
+  configChanges = [],
+  renderChanges = [],
+  irreversible = [],
+  warnings = [{ code: "data-kept", message: "版本回滚只恢复对象与配置，不恢复卷、文件或数据库内容" }],
+  refusal = null,
+} = {}) {
+  return {
+    application: objectRef("Application", "apps", "notes"),
+    observedAt: "2026-12-16T19:21:00Z",
+    plan: { target, baseline, configChanges, renderChanges, irreversible, warnings },
+    refusal,
+  };
+}
+
+// uninstallPreview is the answer of POST …/uninstall-preflight (KOSD-C-122).
+export function uninstallPreview({
+  resourceVersion = "17",
+  workloads = [objectRef("Deployment", "apps", "notes")],
+  adopted = [objectRef("Endpoint", "apps", "notes-web")],
+  volumes = [objectRef("Volume", "apps", "notes-data")],
+  untouched = [{ object: objectRef("Endpoint", "apps", "notes-legacy"), reason: "入口未被 KOS 接管，卸载不会修改它" }],
+  blocked = [],
+  warnings = [{ code: "volumes-kept", message: "卸载不改变卷及其声明的归属与内容；删除卷需要单独确认" }],
+} = {}) {
+  return {
+    application: objectRef("Application", "apps", "notes"),
+    observedAt: "2026-12-16T19:21:00Z",
+    plan: {
+      application: objectRef("Application", "apps", "notes"),
+      resourceVersion,
+      workloads,
+      adopted,
+      volumes,
+      untouched,
+      blocked,
+      warnings,
+    },
+  };
+}
+
+// uninstallChanges is the instance history read after an uninstall. The
+// uninstall record carries the accepted state and the confirmable terminal
+// state the shell must not infer from an empty page (KOSD-C-123).
+export function uninstallChanges({
+  state = "ready",
+  reason = "",
+  name = "notes",
+  namespace = "apps",
+  id = "change-uninstall-1",
+  instanceUID = "uid-notes",
+  fromVersion = "sha256:notes-one",
+  occurredAt = "2026-12-16T19:25:00Z",
+} = {}) {
+  const record = {
+    id,
+    kind: "uninstall",
+    state,
+    instance: objectRef("Application", namespace, name),
+    instanceUID,
+    fromVersion,
+    occurredAt,
+  };
+  if (reason) record.reason = reason;
+  return {
+    application: null,
+    observedAt: "2026-12-16T19:26:00Z",
+    items: [record],
+  };
+}
+
+// appCenterPage is the full app-center projection: discovery entries,
+// installed instances and upgrade paths. Zero-length lists keep their row
+// semantics so the shell shows the product empty states (APPSTORE-C-84).
+export function appCenterPage({
+  entries = [{ name: "notes", version: "2.0.0", digest: "sha256:notes-two" }],
+  installedRows = [instanceRow()],
+  upgradesRows = [],
+  actions = installedActions,
+} = {}) {
+  const observedAt = "2026-12-16T19:20:00Z";
+  return {
+    id: "app-center",
+    title: "应用中心",
+    location: "panel",
+    readOnly: false,
+    sources: ["computed"],
+    items: [
+      {
+        id: "entries",
+        label: "可安装应用",
+        source: "computed",
+        action: "install",
+        observedAt,
+        stale: false,
+        value: entries,
+      },
+      {
+        id: "installed",
+        label: "已安装应用",
+        source: "computed",
+        rowWise: true,
+        observedAt,
+        stale: false,
+        rows: installedRows,
+      },
+      {
+        id: "upgrades",
+        label: "可升级应用",
+        source: "computed",
+        rowWise: true,
+        observedAt,
+        stale: false,
+        rows: upgradesRows,
+      },
+    ],
+    actions,
+  };
+}

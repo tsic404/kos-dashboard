@@ -3,7 +3,18 @@ import test from "node:test";
 
 import { createApi } from "../../pkg/bff/assets/shell/api.js";
 import { changesPath, createApp } from "../../pkg/bff/assets/shell/app.js";
-import { desktopPage, installedActions, installedPage, instanceRow, registry } from "./fixtures.js";
+import {
+  appCenterPage,
+  desktopPage,
+  installedActions,
+  installedPage,
+  instanceRow,
+  objectRef,
+  registry,
+  rollbackPreview,
+  uninstallChanges,
+  uninstallPreview,
+} from "./fixtures.js";
 
 const ownerSession = { username: "owner", role: "Owner", mustChangePassword: false };
 
@@ -108,12 +119,12 @@ async function waitForHtml(root, predicate, label) {
   assert.fail(`timed out waiting for ${label}`);
 }
 
-function startShell({ routes, storage = memoryStorage() }) {
+function startShell({ routes, storage = memoryStorage(), preflightPollMs = 2000 }) {
   const { fetch, calls } = fakeFetch(routes);
   const api = createApi({ fetch, document: { cookie: "kos_bff_csrf=csrf-token" } });
   const root = { innerHTML: "" };
   const { EventSource, sources } = fakeEventSource();
-  const app = createApp({ api, root, storage, EventSource });
+  const app = createApp({ api, root, storage, EventSource, preflightPollMs });
   return { app, root, calls, sources };
 }
 
@@ -124,6 +135,10 @@ function routesFor({ pages = registryWithReports, session = () => reply(200, own
     "GET /api/v1/desktop": () => reply(200, page()),
     "GET /api/v1/pages/appstore": () => reply(200, appstorePage),
     "GET /api/v1/pages/reports": () => reply(200, reportsPage),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-notes" } } }),
+    "GET /api/v1/instances/apps/notes/changes": () =>
+      reply(200, { observedAt: "2026-12-16T19:20:00Z", items: [] }),
     "DELETE /api/v1/resources/DesktopEntry/media-desktop?apiVersion=desktop.kos.tsic.top/v1&namespace=default": () =>
       reply(202, { accepted: true }),
     "PUT /api/v1/preferences/kos-dashboard/read": () => reply(200, { accepted: true }),
@@ -617,4 +632,877 @@ test("旧读取在新读取仍进行中返回__不清理新读取状态且不显
   pending[1](reply(200, answer("userRollback")));
   await waitForHtml(root, (html) => html.includes("userRollback"), "B 的记录");
   assert.ok(!root.innerHTML.includes("autoRollback"), "A 的记录显示在了 B 的行");
+});
+
+const rollbackTrigger = {
+  "data-row-preflight": "rollback",
+  "data-preflight-row": "row:installed:0",
+  "data-row-path": "/api/v1/instances/apps/notes/rollback-preflight",
+  "data-name": "notes",
+  "data-namespace": "apps",
+};
+
+const uninstallTrigger = {
+  "data-row-preflight": "uninstall",
+  "data-preflight-row": "row:installed:0",
+  "data-row-path": "/api/v1/instances/apps/notes/uninstall-preflight",
+  "data-name": "notes",
+  "data-namespace": "apps",
+};
+
+test("回滚预检取消与确认__取消不提交，确认提交所选实例摘要并读回结果", async () => {
+  let currentPage = installedPage();
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/rollback-preflight": () => reply(200, rollbackPreview()),
+    "POST /api/v1/action-requests": () => {
+      const completed = instanceRow();
+      completed.value.rollback = {
+        target: "sha256:notes-zero",
+        baseline: "sha256:notes-one",
+        acceptedAt: "2026-12-16T19:22:00Z",
+        completedAt: "2026-12-16T19:23:00Z",
+      };
+      currentPage = installedPage({ rows: [completed] });
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+    },
+  };
+  const { app, root, calls } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+
+  await app.handleClick({ target: elementWith(rollbackTrigger) });
+  assert.ok(
+    calls.some((call) => call.method === "POST" && call.path === "/api/v1/instances/apps/notes/rollback-preflight"),
+    "回滚预检请求没有发出",
+  );
+  assert.ok(root.innerHTML.includes("目标版本：0.9.0"));
+  assert.ok(root.innerHTML.includes("不恢复卷数据"));
+
+  const beforeCancel = calls.length;
+  await app.handleClick({ target: elementWith({ "data-preflight-cancel": "row:installed:0:rollback" }) });
+  assert.equal(calls.length, beforeCancel, "取消发出了请求");
+  assert.ok(!root.innerHTML.includes("data-preflight-plan"), "取消后预检仍显示");
+  assert.ok(root.innerHTML.includes("row:installed:0"), "取消后实例详情消失");
+
+  await app.handleClick({ target: elementWith(rollbackTrigger) });
+  const beforeConfirm = calls.length;
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:rollback" }) });
+  const issued = calls.slice(beforeConfirm);
+  const write = issued.find((call) => call.method === "POST" && call.path === "/api/v1/action-requests");
+  assert.ok(write, "确认没有提交动作请求");
+  assert.equal(write.headers["X-CSRF-Token"], "csrf-token");
+  assert.deepEqual(JSON.parse(write.body), {
+    kind: "Application",
+    namespace: "apps",
+    name: "notes",
+    action: "rollback",
+    targetDigest: "sha256:render-zero",
+    baselineDigest: "sha256:notes-one",
+  });
+  assert.ok(
+    issued.some((call) => call.method === "GET" && call.path === "/api/v1/pages/app-center"),
+    "确认后没有重读页面",
+  );
+  assert.ok(root.innerHTML.includes("已受理"));
+  assert.ok(root.innerHTML.includes("手动回滚成功"), "没有读回回滚结果");
+  assert.match(root.innerHTML, /data-outcome="rollback" data-outcome-state="ready"/);
+});
+
+test("卸载预检确认__先读回阻塞，行移除后从变更记录读回终态", async () => {
+  let currentPage = installedPage();
+  let confirmed = false;
+  let pageEmpty = false;
+  const blockedRow = instanceRow({ writable: false, links: false, reason: "该实例正在卸载" });
+  blockedRow.value.phase = "Uninstalling";
+  blockedRow.value.uninstall = {
+    blocked: [objectRef("Endpoint", "apps", "notes-web")],
+    blockedSince: "2026-12-16T19:24:00Z",
+    stalled: true,
+  };
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "DELETE /api/v1/resources/Application/notes?namespace=apps": () => {
+      currentPage = installedPage({ rows: [blockedRow] });
+      confirmed = true;
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+    },
+    "GET /api/v1/instances/apps/notes/changes": () =>
+      reply(200, pageEmpty
+        ? uninstallChanges({ instanceUID: "uid-new" })
+        : { observedAt: "2026-12-16T19:25:00Z", items: [] }),
+  };
+  const { app, root, calls, sources } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+  assert.ok(root.innerHTML.includes("完成时移除该实例的快捷方式"));
+  assert.ok(root.innerHTML.includes("Endpoint/apps/notes-legacy"));
+
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }) });
+  const write = calls.find(
+    (call) => call.method === "DELETE" && call.path === "/api/v1/resources/Application/notes?namespace=apps",
+  );
+  assert.ok(write, "确认没有提交卸载删除");
+  assert.equal(write.headers["If-Match"], "17");
+  assert.equal(write.body, undefined);
+  assert.ok(root.innerHTML.includes("已受理"));
+  assert.ok(root.innerHTML.includes("卸载阻塞，尚未完成"), "受理后没有显示执行阻塞");
+  assert.ok(root.innerHTML.includes("未完成项：Endpoint/apps/notes-web"), "阻塞没有列出未完成项");
+  assert.ok(!root.innerHTML.includes("卸载完成"), "阻塞被显示为卸载完成");
+  assert.match(root.innerHTML, /data-preflight-result="pending"/);
+
+  currentPage = installedPage({ rows: [] });
+  pageEmpty = true;
+  sources[0].emit("events", { observedAt: "2026-12-16T19:27:00Z", window: "1h", events: [] });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="ready"'), "卸载终态记录");
+  assert.ok(root.innerHTML.includes("暂无已安装程序"), "卸载后没有显示空列表");
+  assert.ok(root.innerHTML.includes('class="preflight-standalone"'), "实例离开后结果区消失");
+  assert.ok(root.innerHTML.includes("卸载完成"), "没有从变更记录读回卸载终态");
+  assert.ok(root.innerHTML.includes('data-preflight-result-record="uninstall/ready"'));
+  assert.ok(root.innerHTML.includes("记录：卸载 · 就绪"));
+  assert.ok(
+    calls.some((call) => call.method === "GET" && call.path === "/api/v1/instances/apps/notes/changes"),
+    "行移除后没有读取该实例的变更记录",
+  );
+});
+
+test("卸载记录来源失败__显示原因并可重试读取终态", async () => {
+  let currentPage = installedPage();
+  let baselineRead = false;
+  let failRead = true;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "DELETE /api/v1/resources/Application/notes?namespace=apps": () => {
+      currentPage = installedPage({ rows: [] });
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+    },
+    "GET /api/v1/instances/apps/notes/changes": () => {
+      if (!baselineRead) {
+        baselineRead = true;
+        return reply(200, uninstallChanges({ id: "change-old", instanceUID: "uid-old" }));
+      }
+      return failRead
+        ? reply(503, { error: { code: "unavailable", message: "卸载记录来源不可用", stage: "read" } })
+        : reply(200, uninstallChanges({ id: "change-new", instanceUID: "uid-new" }));
+    },
+  };
+  const { app, root, calls } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }) });
+
+  assert.match(root.innerHTML, /data-preflight-result="read-failed" data-preflight-result-failure="true" data-code="unavailable"/);
+  assert.ok(root.innerHTML.includes("卸载记录来源不可用"), "记录失败没有显示原因");
+  assert.ok(!root.innerHTML.includes("卸载完成"), "记录失败被显示为完成");
+  assert.ok(
+    root.innerHTML.includes('data-preflight-result-retry="row:installed:0:uninstall"'),
+    "记录失败没有重新读取入口",
+  );
+
+  failRead = false;
+  const beforeRetry = calls.length;
+  await app.handleClick({
+    target: elementWith({ "data-preflight-result-retry": "row:installed:0:uninstall" }),
+  });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="ready"'), "重试后的卸载终态");
+  assert.equal(
+    calls.slice(beforeRetry).filter((call) => call.path === "/api/v1/instances/apps/notes/changes").length,
+    1,
+    "重试没有重新读取一次记录",
+  );
+  assert.ok(root.innerHTML.includes("卸载完成"));
+});
+
+test("卸载终态归属__旧同名 ready 不算本次，新 accepted 继续读回", async () => {
+  let currentPage = installedPage();
+  const old = uninstallChanges({ id: "change-old", instanceUID: "uid-old", occurredAt: "2026-12-16T19:20:00Z" }).items[0];
+  const accepted = uninstallChanges({
+    id: "change-new-accepted",
+    instanceUID: "uid-new",
+    state: "accepted",
+    occurredAt: "2026-12-16T19:26:00Z",
+  }).items[0];
+  const ready = uninstallChanges({
+    id: "change-new-ready",
+    instanceUID: "uid-new",
+    occurredAt: "2026-12-16T19:27:00Z",
+  }).items[0];
+  let phase = "baseline";
+  let resultReads = 0;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "DELETE /api/v1/resources/Application/notes?namespace=apps": () => {
+      currentPage = installedPage({ rows: [] });
+      phase = "empty";
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+    },
+    "GET /api/v1/instances/apps/notes/changes": () => {
+      resultReads += 1;
+      if (phase === "accepted") return reply(200, { observedAt: "2026-12-16T19:26:00Z", items: [old, accepted] });
+      if (phase === "ready") return reply(200, { observedAt: "2026-12-16T19:27:00Z", items: [old, accepted, ready] });
+      if (phase === "empty") return reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [old] });
+      return reply(200, { observedAt: "2026-12-16T19:24:00Z", items: [] });
+    },
+  };
+  const { app, root, calls, sources } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }) });
+
+  assert.match(root.innerHTML, /data-preflight-result="pending"/);
+  assert.ok(root.innerHTML.includes("尚未读到卸载记录，不能确认完成"), "旧记录被当成本次结果");
+  assert.ok(!root.innerHTML.includes("卸载完成"), "只有旧记录时显示为完成");
+  assert.equal(resultReads, 2, "预检基线或本次结果读取次数不符");
+
+  phase = "accepted";
+  const beforeAccepted = resultReads;
+  sources[0].emit("events", { observedAt: "2026-12-16T19:26:00Z", window: "1h", events: [] });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="accepted"'), "本次 accepted 记录");
+  assert.ok(root.innerHTML.includes("卸载已受理，执行中"));
+  assert.ok(!root.innerHTML.includes("卸载完成"), "执行中显示为完成");
+  assert.ok(resultReads > beforeAccepted, "accepted 后停止自动读回");
+
+  phase = "ready";
+  const beforeReady = resultReads;
+  sources[0].emit("events", { observedAt: "2026-12-16T19:27:00Z", window: "1h", events: [] });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="ready"'), "本次 ready 记录");
+  assert.ok(root.innerHTML.includes('data-preflight-result-record="uninstall/ready"'));
+  assert.ok(root.innerHTML.includes("卸载完成"));
+  assert.ok(resultReads > beforeReady, "ready 后没有读取本次终态");
+  assert.ok(calls.some((call) => call.path === "/api/v1/instances/apps/notes/changes"));
+});
+
+test("卸载终态归属__新 failed 显示失败原因", async () => {
+  let currentPage = installedPage();
+  const old = uninstallChanges({ id: "change-old", instanceUID: "uid-old" }).items[0];
+  const failed = uninstallChanges({
+    id: "change-new-failed",
+    instanceUID: "uid-new",
+    state: "failed",
+    reason: "入口仍被引用",
+    occurredAt: "2026-12-16T19:27:00Z",
+  }).items[0];
+  let confirmed = false;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "DELETE /api/v1/resources/Application/notes?namespace=apps": () => {
+      currentPage = installedPage({ rows: [] });
+      confirmed = true;
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+    },
+    "GET /api/v1/instances/apps/notes/changes": () =>
+      reply(200, { observedAt: "2026-12-16T19:27:00Z", items: confirmed ? [old, failed] : [old] }),
+  };
+  const { app, root } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }) });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="failed"'), "本次 failed 记录");
+  assert.ok(root.innerHTML.includes("卸载失败"));
+  assert.ok(root.innerHTML.includes("入口仍被引用"));
+  assert.ok(!root.innerHTML.includes("卸载完成"), "失败被显示为完成");
+});
+
+test("预检归属依据读取中__不显示确认且不发写请求", async () => {
+  let resolveBaseline;
+  const baseline = new Promise((resolve) => {
+    resolveBaseline = resolve;
+  });
+  let postCount = 0;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, installedPage()),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => {
+      postCount += 1;
+      return reply(200, uninstallPreview());
+    },
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "GET /api/v1/instances/apps/notes/changes": () => baseline,
+  };
+  const { app, root, calls } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  const opening = app.handleClick({ target: elementWith(uninstallTrigger) });
+  await waitForHtml(root, (html) => html.includes('data-preflight-provenance="reading"'), "归属依据读取中");
+  assert.ok(!root.innerHTML.includes("data-preflight-confirm="), "归属依据读取中仍显示确认");
+
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }) });
+  assert.ok(
+    !calls.some((call) => call.method === "DELETE" && call.path === "/api/v1/resources/Application/notes?namespace=apps"),
+    "归属依据读取中提交了确认",
+  );
+
+  resolveBaseline(reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [] }));
+  await opening;
+  await waitForHtml(root, (html) => html.includes("data-preflight-confirm="), "确认入口");
+  assert.equal(postCount, 1, "重试或轮询重复发送了预检");
+});
+
+test("预检归属依据读取失败__显示原因且重试后恢复确认", async () => {
+  let failBaseline = true;
+  let baselineCalls = 0;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, installedPage()),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "GET /api/v1/instances/apps/notes/changes": () => {
+      baselineCalls += 1;
+      return failBaseline
+        ? reply(503, { error: { code: "unavailable", message: "变更记录来源不可用", stage: "read" } })
+        : reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [] });
+    },
+  };
+  const { app, root, calls } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+
+  assert.match(root.innerHTML, /data-preflight-provenance="failed"/);
+  assert.ok(root.innerHTML.includes("变更记录来源不可用"));
+  assert.ok(root.innerHTML.includes('data-preflight-provenance-retry="row:installed:0:uninstall"'));
+  assert.ok(!root.innerHTML.includes("data-preflight-confirm="), "归属依据失败仍显示确认");
+
+  const beforeConfirm = calls.length;
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }) });
+  assert.ok(
+    !calls.slice(beforeConfirm).some((call) => call.method === "DELETE"),
+    "归属依据失败仍提交了确认",
+  );
+
+  failBaseline = false;
+  await app.handleClick({
+    target: elementWith({ "data-preflight-provenance-retry": "row:installed:0:uninstall" }),
+  });
+  await waitForHtml(root, (html) => html.includes("data-preflight-confirm="), "重试后确认入口");
+  assert.ok(baselineCalls >= 2, "重试没有重新读取归属基线");
+  assert.ok(!root.innerHTML.includes('data-preflight-provenance="failed"'), "重试后仍显示归属失败");
+});
+
+test("卸载终态__阻塞行仍在时不报完成且无事件更新列表与结果", async () => {
+  let reads = 0;
+  let pageReadsAfterDelete = 0;
+  let uninstallStarted = false;
+  const blockedRow = instanceRow({ writable: false, links: false, reason: "该实例正在卸载" });
+  blockedRow.value.phase = "Uninstalling";
+  blockedRow.value.uninstall = {
+    blocked: [objectRef("Endpoint", "apps", "notes-web")],
+    blockedSince: "2026-12-16T19:24:00Z",
+    stalled: true,
+  };
+  const leadRow = instanceRow({ name: "lead" });
+  let currentPage = installedPage({ rows: [leadRow, instanceRow()] });
+  const accepted = uninstallChanges({ id: "change-new-accepted", instanceUID: "uid-new", state: "accepted" }).items[0];
+  const ready = uninstallChanges({ id: "change-new-ready", instanceUID: "uid-new" }).items[0];
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => {
+      if (uninstallStarted) pageReadsAfterDelete += 1;
+      return reply(200, uninstallStarted && pageReadsAfterDelete >= 3 ? installedPage({ rows: [] }) : currentPage);
+    },
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "DELETE /api/v1/resources/Application/notes?namespace=apps": () => {
+      uninstallStarted = true;
+      currentPage = installedPage({ rows: [blockedRow] });
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+    },
+    "GET /api/v1/instances/apps/notes/changes": () => {
+      reads += 1;
+      if (reads === 1) return reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [] });
+      if (reads === 2) return reply(200, { observedAt: "2026-12-16T19:26:00Z", items: [accepted] });
+      return reply(200, { observedAt: "2026-12-16T19:27:00Z", items: [accepted, ready] });
+    },
+  };
+  const { app, root } = startShell({ routes, preflightPollMs: 20 });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({
+    target: elementWith({ ...uninstallTrigger, "data-preflight-row": "row:installed:1" }),
+  });
+  await app.handleClick({
+    target: elementWith({ "data-preflight-confirm": "row:installed:1:uninstall" }),
+  });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="accepted"'), "首次读取本次 accepted");
+  await waitForHtml(
+    root,
+    (html) => html.includes('data-preflight-result="pending"') && html.includes('data-preflight-result-record="uninstall/ready"'),
+    "阻塞行保留 ready 记录",
+  );
+  assert.ok(root.innerHTML.includes('data-row="row:installed:0"'), "前一行消失后目标没有换位到首行");
+  const shiftedRowStart = root.innerHTML.indexOf('data-row="row:installed:0"');
+  const shiftedRowEnd = root.innerHTML.indexOf("</li>", shiftedRowStart);
+  assert.ok(
+    shiftedRowStart >= 0 && shiftedRowEnd > shiftedRowStart
+      && root.innerHTML.slice(shiftedRowStart, shiftedRowEnd).includes('data-preflight-accepted="true"'),
+    "换位后的目标行没有承载本次预检面板",
+  );
+  assert.ok(!root.innerHTML.includes("preflight-standalone"), "目标行仍在时把预检当成已移除显示");
+  assert.ok(root.innerHTML.includes("该实例正在卸载"), "换位后的阻塞原因未显示");
+  assert.ok(root.innerHTML.includes("卸载阻塞，尚未完成"));
+  assert.ok(!root.innerHTML.includes("卸载完成"), "阻塞行仍存在时报告了卸载完成");
+
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="ready"'), "无事件更新列表与终态");
+  assert.ok(root.innerHTML.includes("暂无已安装程序"), "实例移除后没有更新列表");
+  assert.ok(root.innerHTML.includes("卸载完成"));
+  assert.ok(root.innerHTML.includes('data-preflight-result-record="uninstall/ready"'));
+  assert.ok(pageReadsAfterDelete >= 3, "没有轮询页面投影以更新列表");
+  assert.ok(reads >= 4, "没有继续读取本次终态");
+});
+
+test("双 item 同实例__预检只挂在发起 item 且该行移除后读回终态", async () => {
+  let reads = 0;
+  const accepted = uninstallChanges({ id: "change-new-accepted", instanceUID: "uid-new", state: "accepted" }).items[0];
+  const ready = uninstallChanges({ id: "change-new-ready", instanceUID: "uid-new" }).items[0];
+  let currentPage = appCenterPage({
+    installedRows: [instanceRow()],
+    upgradesRows: [instanceRow()],
+  });
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "DELETE /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") }),
+    "GET /api/v1/instances/apps/notes/changes": () => {
+      reads += 1;
+      if (reads === 1) return reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [] });
+      if (reads === 2) return reply(200, { observedAt: "2026-12-16T19:26:00Z", items: [accepted] });
+      return reply(200, { observedAt: "2026-12-16T19:27:00Z", items: [accepted, ready] });
+    },
+  };
+  const { app, root } = startShell({ routes, preflightPollMs: 200 });
+  await app.start();
+  await app.navigate("app-center");
+  assert.ok(root.innerHTML.includes('data-row="row:installed:0"'), "页面没有安装列表行");
+  assert.ok(root.innerHTML.includes('data-row="row:upgrades:0"'), "页面没有可升级列表行");
+
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+  await app.handleClick({
+    target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }),
+  });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="accepted"'), "首次读取本次 accepted");
+  assert.equal((root.innerHTML.match(/data-preflight-kind="/g) || []).length, 1, "双 item 同实例页面为同一预检渲染了多个面板");
+  const installedPos = root.innerHTML.indexOf('data-row="row:installed:0"');
+  const upgradesPos = root.innerHTML.indexOf('data-row="row:upgrades:0"');
+  const panelPos = root.innerHTML.indexOf('data-preflight-kind="uninstall"');
+  assert.ok(panelPos > installedPos && panelPos < upgradesPos, "预检面板没有只挂在发起 item 的实例行");
+
+  currentPage = appCenterPage({
+    installedRows: [],
+    upgradesRows: [instanceRow()],
+  });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="ready"'), "发起 item 行移除后读回终态");
+  assert.ok(root.innerHTML.includes('data-row="row:upgrades:0"'), "可升级列表的同实例行不应消失");
+  assert.ok(!root.innerHTML.includes('data-row="row:installed:'), "发起 item 的实例行未移除");
+  assert.ok(root.innerHTML.includes('class="preflight-standalone"'), "发起行移除后结果没有独立保留");
+  assert.ok(root.innerHTML.includes("卸载完成"));
+  assert.equal((root.innerHTML.match(/data-preflight-kind="/g) || []).length, 1, "终态面板重复");
+  assert.ok(reads >= 3, "没有读取本次终态记录");
+});
+
+test("卸载终态归属__同毫秒 ready 排在 accepted 前仍取终态", async () => {
+  let currentPage = installedPage();
+  const accepted = uninstallChanges({
+    id: "768e0e0000000000000000000000000000000000000000000000000000000000",
+    instanceUID: "uid-new",
+    state: "accepted",
+    occurredAt: "2026-12-16T19:27:00Z",
+  }).items[0];
+  const ready = uninstallChanges({
+    id: "1cf1730000000000000000000000000000000000000000000000000000000000",
+    instanceUID: "uid-new",
+    occurredAt: "2026-12-16T19:27:00Z",
+  }).items[0];
+  let reads = 0;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "DELETE /api/v1/resources/Application/notes?namespace=apps": () => {
+      currentPage = installedPage({ rows: [] });
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+    },
+    "GET /api/v1/instances/apps/notes/changes": () => {
+      reads += 1;
+      if (reads === 1) return reply(200, { observedAt: "2026-12-16T19:26:00Z", items: [] });
+      return reply(200, { observedAt: "2026-12-16T19:27:00Z", items: [ready, accepted] });
+    },
+  };
+  const { app, root } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }) });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="ready"'), "同毫秒真实顺序的终态");
+  assert.ok(root.innerHTML.includes("卸载完成"));
+  assert.ok(!root.innerHTML.includes('data-preflight-result="accepted"'), "终态被 accepted 覆盖");
+});
+
+test("旧面板的晚到刷新__不关闭新面板的轮询", async () => {
+  const rowA = instanceRow({ name: "a" });
+  const rowB = instanceRow({ name: "b" });
+  let currentPage = installedPage({ rows: [rowA, rowB] });
+  let holdPage = false;
+  let resolveARefresh;
+  const aRefresh = new Promise((resolve) => {
+    resolveARefresh = resolve;
+  });
+  let readsB = 0;
+  let bReady = false;
+  const acceptedB = uninstallChanges({ id: "change-b-accepted", name: "b", instanceUID: "uid-b", state: "accepted" }).items[0];
+  const readyB = uninstallChanges({ id: "change-b-ready", name: "b", instanceUID: "uid-b" }).items[0];
+  const triggerA = {
+    ...uninstallTrigger,
+    "data-row-path": "/api/v1/instances/apps/a/uninstall-preflight",
+    "data-name": "a",
+    "data-preflight-row": "row:installed:0",
+  };
+  const triggerB = {
+    ...uninstallTrigger,
+    "data-row-path": "/api/v1/instances/apps/b/uninstall-preflight",
+    "data-name": "b",
+    "data-preflight-row": "row:installed:1",
+  };
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => {
+      if (holdPage) {
+        holdPage = false;
+        return aRefresh;
+      }
+      return reply(200, currentPage);
+    },
+    "POST /api/v1/instances/apps/a/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "POST /api/v1/instances/apps/b/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/a?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-a" } } }),
+    "GET /api/v1/resources/Application/b?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-b" } } }),
+    "DELETE /api/v1/resources/Application/a?namespace=apps": () =>
+      reply(202, { accepted: true, ref: objectRef("Application", "apps", "a") }),
+    "DELETE /api/v1/resources/Application/b?namespace=apps": () => {
+      currentPage = installedPage({ rows: [] });
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "b") });
+    },
+    "GET /api/v1/instances/apps/a/changes": () => reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [] }),
+    "GET /api/v1/instances/apps/b/changes": () => {
+      readsB += 1;
+      if (readsB === 1) return reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [] });
+      if (!bReady) return reply(200, { observedAt: "2026-12-16T19:26:00Z", items: [acceptedB] });
+      return reply(200, { observedAt: "2026-12-16T19:27:00Z", items: [acceptedB, readyB] });
+    },
+  };
+  const { app, root } = startShell({ routes, preflightPollMs: 100 });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(triggerA) });
+  holdPage = true;
+  const confirmingA = app.handleClick({
+    target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }),
+  });
+  await waitForHtml(root, (html) => html.includes('data-preflight-accepted="true"'), "A 受理");
+  await app.handleClick({
+    target: elementWith({ "data-preflight-cancel": "row:installed:0:uninstall" }),
+  });
+  await app.handleClick({ target: elementWith(triggerB) });
+  await app.handleClick({
+    target: elementWith({ "data-preflight-confirm": "row:installed:1:uninstall" }),
+  });
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="accepted"'), "B 首次 accepted");
+  resolveARefresh(reply(200, currentPage));
+  await confirmingA;
+  bReady = true;
+  await waitForHtml(root, (html) => html.includes('data-preflight-result="ready"'), "B 仍能轮询终态");
+  assert.ok(root.innerHTML.includes("卸载完成"));
+});
+
+for (const scenario of [
+  { status: 200, label: "迟到成功" },
+  { status: 401, label: "迟到 401" },
+]) {
+  test(`轮询页面刷新${scenario.label}__不影响重新登录会话`, async () => {
+    let currentPage = installedPage();
+    let holdPage = false;
+    let resolvePollPage;
+    let markPollStarted;
+    const pollPage = new Promise((resolve) => {
+      resolvePollPage = resolve;
+    });
+    const pollStarted = new Promise((resolve) => {
+      markPollStarted = resolve;
+    });
+    const accepted = uninstallChanges({ id: "change-poll-accepted", instanceUID: "uid-new", state: "accepted" }).items[0];
+    let reads = 0;
+    const routes = {
+      ...routesFor({ pages: appCenterRegistry }),
+      "GET /api/v1/pages/app-center": () => {
+        if (holdPage) {
+          holdPage = false;
+          markPollStarted();
+          return pollPage;
+        }
+        return reply(200, currentPage);
+      },
+      "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+      "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+        reply(200, { object: { metadata: { uid: "uid-new" } } }),
+      "DELETE /api/v1/resources/Application/notes?namespace=apps": () => {
+        currentPage = installedPage({ rows: [] });
+        return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+      },
+      "GET /api/v1/instances/apps/notes/changes": () => {
+        reads += 1;
+        if (reads === 1) return reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [] });
+        return reply(200, { observedAt: "2026-12-16T19:26:00Z", items: [accepted] });
+      },
+      "POST /api/v1/auth/logout": () => reply(200, { ok: true }),
+      "POST /api/v1/auth/login": () =>
+        reply(200, { username: "owner", role: "Owner", mustChangePassword: false }),
+    };
+    const { app, root } = startShell({ routes, preflightPollMs: 80 });
+    await app.start();
+    await app.navigate("app-center");
+    await app.handleClick({ target: elementWith(uninstallTrigger) });
+    await app.handleClick({
+      target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }),
+    });
+    holdPage = true;
+    await pollStarted;
+
+    await app.logout();
+    currentPage = installedPage({ rows: [instanceRow({ name: "new-session-row" })] });
+    await app.login("owner", "secret");
+    await app.navigate("app-center");
+    await waitForHtml(root, (html) => html.includes("new-session-row"), "重新登录后的投影");
+    resolvePollPage(
+      scenario.status === 200
+        ? reply(200, installedPage({ rows: [instanceRow({ name: "old-session-row" })] }))
+        : reply(401, { error: { code: "unauthenticated", message: "旧会话失效", stage: "authorize" } }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(app.state.session, `旧轮询 ${scenario.status} 清掉了重新登录后的会话`);
+    assert.ok(root.innerHTML.includes("new-session-row"), `旧轮询 ${scenario.status} 覆盖了新会话的同页投影`);
+    assert.ok(!root.innerHTML.includes("old-session-row"), "旧轮询写入了旧页面的行");
+  });
+}
+
+test("轮询页面刷新当前会话 401__仍退出登录", async () => {
+  let currentPage = installedPage();
+  let failPage = false;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () =>
+      failPage
+        ? reply(401, { error: { code: "unauthenticated", message: "会话失效", stage: "authorize" } })
+        : reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "GET /api/v1/instances/apps/notes/changes": () =>
+      reply(200, { observedAt: "2026-12-16T19:25:00Z", items: [] }),
+    "DELETE /api/v1/resources/Application/notes?namespace=apps": () => {
+      currentPage = installedPage({ rows: [] });
+      failPage = true;
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") });
+    },
+  };
+  const { app, root } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+  await app.handleClick({
+    target: elementWith({ "data-preflight-confirm": "row:installed:0:uninstall" }),
+  });
+  await waitForHtml(root, (html) => html.includes('data-form="login"'), "当前会话 401 退出登录");
+  assert.ok(!app.state.session, "当前会话 401 没有退出登录");
+});
+
+test("归属依据旧会话 401__不清掉重新登录会话而当前会话 401 仍退出", async () => {
+  let resolveBaseline;
+  let firstBaseline = true;
+  const pending = new Promise((resolve) => {
+    resolveBaseline = resolve;
+  });
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, installedPage()),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () => reply(200, uninstallPreview()),
+    "GET /api/v1/resources/Application/notes?namespace=apps": () =>
+      reply(200, { object: { metadata: { uid: "uid-new" } } }),
+    "GET /api/v1/instances/apps/notes/changes": () => {
+      if (firstBaseline) {
+        firstBaseline = false;
+        return pending;
+      }
+      return reply(401, { error: { code: "unauthenticated", message: "会话无效", stage: "authorize" } });
+    },
+    "POST /api/v1/auth/logout": () => reply(200, { ok: true }),
+    "POST /api/v1/auth/login": () =>
+      reply(200, { username: "owner", role: "Owner", mustChangePassword: false }),
+  };
+  const { app, root } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  const opening = app.handleClick({ target: elementWith(uninstallTrigger) });
+  await waitForHtml(root, (html) => html.includes('data-preflight-provenance="reading"'), "归属读取中");
+  await app.logout();
+  await app.login("owner", "secret");
+  assert.ok(app.state.session, "重新登录没有会话");
+  resolveBaseline(reply(401, { error: { code: "unauthenticated", message: "旧会话失效", stage: "authorize" } }));
+  await opening;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(app.state.session, "旧 401 清掉了重新登录后的会话");
+  assert.ok(root.innerHTML.includes("应用中心"), "旧 401 清掉了重新登录后的页面");
+
+  await app.handleClick({ target: elementWith(uninstallTrigger) });
+  assert.ok(!app.state.session, "当前会话 401 没有退出登录");
+  assert.match(root.innerHTML, /data-form="login"/);
+});
+
+test("预检后行失去写权__撤下确认且旧入口不发请求", async () => {
+  let currentPage = installedPage();
+  const routes = {
+    ...routesFor({
+      pages: appCenterRegistry,
+      session: () => reply(200, { username: "member", role: "Member", mustChangePassword: false }),
+    }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/instances/apps/notes/rollback-preflight": () => reply(200, rollbackPreview()),
+    "POST /api/v1/action-requests": () =>
+      reply(202, { accepted: true, ref: objectRef("Application", "apps", "notes") }),
+  };
+  const { app, root, calls, sources } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(rollbackTrigger) });
+  assert.ok(root.innerHTML.includes('data-preflight-confirm="row:installed:0:rollback"'), "可写行没有确认入口");
+
+  currentPage = installedPage({
+    rows: [instanceRow({ writable: false, reason: "当前会话无权修改该目标", links: false })],
+  });
+  sources[0].emit("events", { observedAt: "2026-12-16T19:28:00Z", window: "1h", events: [] });
+  await waitForHtml(root, (html) => html.includes('data-preflight-readonly="true"'), "只读预检");
+  assert.ok(root.innerHTML.includes("当前会话无权修改该目标"), "只读原因丢失");
+  assert.ok(!root.innerHTML.includes("data-preflight-confirm="), "行失去写权后仍显示确认");
+  assert.ok(!root.innerHTML.includes("data-preflight-retry="), "行失去写权后仍显示预检重试");
+  assert.ok(root.innerHTML.includes('data-changes="changes:installed:0"'), "只读行的记录入口丢失");
+
+  const beforeConfirm = calls.length;
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:rollback" }) });
+  assert.ok(
+    !calls.slice(beforeConfirm).some((call) => call.path === "/api/v1/action-requests"),
+    "旧预检仍向失去写权的行提交确认",
+  );
+});
+
+test("确认被拒__就地显示原因并保留预检与实例行", async () => {
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, installedPage()),
+    "POST /api/v1/instances/apps/notes/rollback-preflight": () => reply(200, rollbackPreview()),
+    "POST /api/v1/action-requests": () =>
+      reply(403, { error: { code: "permission_denied", message: "当前会话无权回滚该实例", stage: "authorize" } }),
+  };
+  const { app, root, calls } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(rollbackTrigger) });
+  const beforeConfirm = calls.length;
+  await app.handleClick({ target: elementWith({ "data-preflight-confirm": "row:installed:0:rollback" }) });
+  assert.ok(
+    !calls.slice(beforeConfirm).some((call) => call.method === "GET" && call.path === "/api/v1/pages/app-center"),
+    "被拒的确认仍重读了页面",
+  );
+  assert.match(root.innerHTML, /data-preflight-confirm-failure="true" data-code="permission_denied"/);
+  assert.ok(root.innerHTML.includes("当前会话无权回滚该实例"));
+  assert.ok(root.innerHTML.includes("目标版本：0.9.0"), "确认失败后预检计划丢失");
+  assert.ok(!root.innerHTML.includes('data-preflight-accepted="true"'), "被拒的确认显示了受理");
+});
+
+test("预检读取失败__就地显示原因并可重试", async () => {
+  let fail = true;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, installedPage()),
+    "POST /api/v1/instances/apps/notes/rollback-preflight": () =>
+      fail
+        ? reply(503, { error: { code: "unavailable", message: "回滚预检来源不可用", stage: "read" } })
+        : reply(200, rollbackPreview()),
+  };
+  const { app, root, calls } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+  await app.handleClick({ target: elementWith(rollbackTrigger) });
+  assert.match(root.innerHTML, /data-preflight-failure="true" data-code="unavailable"/);
+  assert.ok(root.innerHTML.includes("回滚预检来源不可用"));
+  assert.ok(!root.innerHTML.includes("data-preflight-confirm="), "读取失败后提供了确认");
+
+  fail = false;
+  const beforeRetry = calls.length;
+  await app.handleClick({ target: elementWith({ "data-preflight-retry": "row:installed:0:rollback" }) });
+  assert.equal(
+    calls.slice(beforeRetry).filter((call) => call.path === "/api/v1/instances/apps/notes/rollback-preflight").length,
+    1,
+    "重试没有重新发送一次预检",
+  );
+  assert.ok(root.innerHTML.includes("目标版本：0.9.0"));
+  assert.ok(root.innerHTML.includes('data-preflight-confirm="row:installed:0:rollback"'));
+});
+
+test("预检迟到响应__取消或另开预检后不覆盖当前结果", async () => {
+  const pending = [];
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, installedPage()),
+    "POST /api/v1/instances/apps/notes/rollback-preflight": () =>
+      new Promise((resolve) => pending.push(resolve)),
+    "POST /api/v1/instances/apps/notes/uninstall-preflight": () =>
+      new Promise((resolve) => pending.push(resolve)),
+  };
+  const { app, root } = startShell({ routes });
+  await app.start();
+  await app.navigate("app-center");
+
+  void app.handleClick({ target: elementWith(rollbackTrigger) });
+  assert.match(root.innerHTML, /data-preflight-state="loading"/);
+  await app.handleClick({ target: elementWith({ "data-preflight-cancel": "row:installed:0:rollback" }) });
+  assert.ok(!root.innerHTML.includes("data-preflight-kind"), "取消后仍显示预检");
+
+  void app.handleClick({ target: elementWith(uninstallTrigger) });
+  pending[1](reply(200, uninstallPreview()));
+  await waitForHtml(root, (html) => html.includes('data-preflight-plan="uninstall"'), "当前卸载预检");
+  pending[0](reply(200, rollbackPreview()));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(root.innerHTML.includes('data-preflight-plan="uninstall"'), "迟到响应覆盖了当前预检");
+  assert.ok(!root.innerHTML.includes("目标版本：0.9.0"), "旧回滚响应显示在当前结果上");
 });

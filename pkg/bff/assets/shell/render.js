@@ -26,6 +26,11 @@ const ROLE_LABELS = { Owner: "所有者", Member: "成员", Guest: "访客" };
 const ROLE_RANK = { Guest: 1, Member: 2, Owner: 3 };
 const VISIBILITY_LABELS = { everyone: "所有人", owner: "仅所有者" };
 const EMPTY = "暂无数据";
+// The app-center page names its own empty states (APPSTORE-C-84); the generic
+// page empty would make discovery and program management indistinguishable.
+const APP_CENTER_PAGE_ID = "app-center";
+const EMPTY_INSTALLED = "暂无已安装程序";
+const EMPTY_DISCOVERY = "暂无可见目录条目";
 const MAX_VALUE_COLUMNS = 6;
 // NESTED_DEPTH bounds how deep a cell expands nested records; beyond it the
 // value is shown as its JSON form rather than an unreadable chain of lists.
@@ -47,15 +52,18 @@ export function roleAllows(sessionRole, requiredRole) {
 
 // access is what one page render knows about the caller: the actions the page
 // declared, the session's role, whether the page is read-only, the action being
-// submitted right now and the row whose history is being read.
-function accessOf(page, session, pending = "", changes = null) {
+// submitted right now, the row whose history is being read and the row whose
+// preflight is open.
+function accessOf(page, session, pending = "", changes = null, preflight = null) {
   return {
+    pageId: page && page.id ? page.id : "",
     actions: Array.isArray(page.actions) ? page.actions : [],
     role: session && session.role ? session.role : "",
     readOnly: Boolean(page && page.readOnly),
     pending: pending || "",
     busy: Boolean(pending),
     changes: changes || null,
+    preflight: preflight || null,
   };
 }
 
@@ -253,7 +261,7 @@ function renderPageSurface(state, pages) {
   const isListed = pages.some((entry) => entry.id === pageId);
   const pendingKey = state.pending && state.pending.pageId === pageId ? state.pending.key : "";
   let body = "";
-  if (page) body = renderPage(page, session, pendingKey, state.changes);
+  if (page) body = renderPage(page, session, pendingKey, state.changes, state.preflight);
   else if (!error) body = isListed ? `<p class="loading" data-state="loading">正在读取页面…</p>` : renderNoPages();
   const content =
     (state.answer ? renderActionAnswer(state.answer) : "") + (error ? renderFailure(error) : "") + body;
@@ -382,8 +390,8 @@ function renderNoPages() {
 // renderPage renders one page: its declared items with their sources, its
 // read-only notice and the banner the shell shows above it. Only actions the
 // session role may submit get an entry (KOSD-C-59).
-export function renderPage(page, session, pending = "", changes = null) {
-  const access = accessOf(page, session, pending, changes);
+export function renderPage(page, session, pending = "", changes = null, preflight = null) {
+  const access = accessOf(page, session, pending, changes, preflight);
   const items = (page.items || []).map((item) => renderItem(item, access)).join("");
   const sources = Array.isArray(page.sources) ? page.sources : [];
   const declared = [
@@ -405,6 +413,7 @@ export function renderPage(page, session, pending = "", changes = null) {
   ${renderBanner(page.banner)}
   ${page.readOnly ? `<p class="readonly" data-readonly="true">只读：${escapeHtml(page.readOnlyReason || "该页面不提供修改入口")}</p>` : ""}
   <div class="items">${items || `<p class="empty">${EMPTY}</p>`}</div>
+  ${renderStandalonePreflight(page, access)}
 </article>`;
 }
 
@@ -423,7 +432,7 @@ export function renderItem(item, access = { actions: [], role: "" }) {
   const observed = item.observedAt
     ? `<span class="observed">观测于 ${escapeHtml(formatTime(item.observedAt))}</span>`
     : "";
-  const reason = itemReason(item);
+  const reason = itemReason(item, access);
   return `
 <section class="item" data-item="${escapeHtml(item.id)}" data-source="${escapeHtml(item.source)}">
   <header class="item-header">
@@ -439,12 +448,31 @@ export function renderItem(item, access = { actions: [], role: "" }) {
 }
 
 // itemReason states why an item offers nothing: the projection's own reason,
-// or KOSD-C-53's no-writable-row statement when a row-wise item carries no row.
-function itemReason(item) {
-  const declared = item.reason || "";
-  if (declared) return declared;
+// the app-center empty state its product names, or KOSD-C-53's no-writable-row
+// statement when a row-wise item carries no row. A custom project reason wins
+// over the generic product empty text.
+function itemReason(item, access) {
   const rows = Array.isArray(item.rows) ? item.rows : [];
-  return item.rowWise && rows.length === 0 ? REASON_NO_WRITABLE_ROW : "";
+  if (item.rowWise && rows.length === 0) {
+    return emptyStateText(item, access, REASON_NO_WRITABLE_ROW);
+  }
+  // The entries renderer states its own empty state so the item reason below
+  // the value never repeats it.
+  if (item.id === "entries" && Array.isArray(item.value) && item.value.length === 0) return "";
+  return item.reason || "";
+}
+
+// emptyStateText names what an empty product list shows. A reason the project
+// wrote itself keeps priority over the product's generic empty text; the
+// generic shell reasons are replaced with the text the product contract names.
+function emptyStateText(item, access, fallback) {
+  const declared = typeof item.reason === "string" ? item.reason : "";
+  if (declared && !GENERIC_EMPTY_REASONS.has(declared)) return declared;
+  if (access && access.pageId === APP_CENTER_PAGE_ID) {
+    if (item.id === "entries") return EMPTY_DISCOVERY;
+    if (item.id === "installed" || item.id === "upgrades") return EMPTY_INSTALLED;
+  }
+  return declared || fallback;
 }
 
 // ITEM_ACTIONS_OWNED names the items whose renderer already offers the item's
@@ -454,6 +482,12 @@ const ITEM_ACTIONS_OWNED = new Set(["entries", "notifications"]);
 // REASON_NO_WRITABLE_ROW states why a row-wise item shows no row: no target the
 // session may write was delivered (KOSD-C-53).
 const REASON_NO_WRITABLE_ROW = "该会话没有可写的行";
+// REASON_NO_MODIFICATION_ENTRY is the control plane's generic row/item reason
+// when the session role does not admit the action (KOSD-C-53).
+const REASON_NO_MODIFICATION_ENTRY = "该动作对当前角色没有修改入口";
+// GENERIC_EMPTY_REASONS are the shell's own remarks, not product-written
+// reasons, so a product empty state replaces them.
+const GENERIC_EMPTY_REASONS = new Set([REASON_NO_WRITABLE_ROW, REASON_NO_MODIFICATION_ENTRY]);
 // METHOD_LABELS name a generic modification entry by the write it submits.
 const METHOD_LABELS = { POST: "新建", PUT: "更新", DELETE: "删除" };
 // DEFAULT_ACTION_LABEL names a modification entry whose write method has no
@@ -603,44 +637,55 @@ function rowIdentityOf(row) {
   };
 }
 
-// rowPreflights are the preflight controls a writable row carries inside its
+// ROW_PREFLIGHTS are the preflight controls a writable row carries inside its
 // link group (APPSTORE-C-84). The group is written row-only, so a row the
 // session may write is where the controls exist; a row without the group
 // offers none.
 const ROW_PREFLIGHTS = [
-  ["rollbackPreflight", "回滚预检"],
-  ["uninstallPreflight", "卸载预检"],
+  ["rollbackPreflight", "rollback", "回滚预检"],
+  ["uninstallPreflight", "uninstall", "卸载预检"],
 ];
+// ROW_STATUS_FIELDS are read back as their own outcome sections rather than as
+// generic row fields.
+const ROW_STATUS_FIELDS = new Set(["links", "rollback", "uninstall"]);
 
 // renderRow renders one row: its record fields, the write its own entry
-// submits and, for a row the session may not write, the reason it carries.
+// submits, its outcomes and, for a row the session may not write, the reason
+// it carries.
 function renderRow(item, row, index, access) {
   const rowKey = `row:${item.id}:${index}`;
   const identity = rowIdentityOf(row);
-  const controls = row && row.writable ? renderRowControls(row, rowKey, identity, access) : "";
+  const value = rowValueOf(row);
+  const preflight = preflightForRow(access && access.preflight, item.id, identity);
+  const controls = row && row.writable ? renderRowControls(row, rowKey, identity, access, item.id) : "";
   const reason = row && !row.writable && row.reason
     ? `<p class="reason" data-row-reason="${escapeHtml(rowKey)}">${escapeHtml(row.reason)}</p>`
     : "";
   return `<li class="row" data-row="${escapeHtml(rowKey)}" data-writable="${Boolean(row && row.writable)}">
-  ${renderRowValue(rowValueOf(row))}
+  ${renderRowValue(value)}
+  ${renderRowOutcome(value)}
   ${controls}
   ${reason}
+  ${preflight ? renderPreflight(preflight, value, preflightAccessOf(preflight, row, access)) : ""}
   ${renderRowHistory(item, index, identity, access)}
 </li>`;
 }
 
 // renderRowValue renders a row's fields. The link group the domain sends only
 // on a writable row is navigation the shell reaches through the row's entry and
-// the history read, not a field to display (KOSD-C-53).
+// the history read, not a field to display (KOSD-C-53). Rollback and uninstall
+// status render as their own outcome sections so acceptance and the terminal
+// state stay distinct.
 function renderRowValue(value) {
-  const fields = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "links"));
+  const fields = Object.fromEntries(Object.entries(value).filter(([key]) => !ROW_STATUS_FIELDS.has(key)));
+  if (Object.keys(fields).length === 0) return "";
   return renderValue(fields);
 }
 
 // renderRowControls renders the controls a writable row offers: its own write
 // entry and the preflights its link group names (KOSD-C-53, APPSTORE-C-84).
 // The page's generic routes never supply a row entry.
-function renderRowControls(row, rowKey, identity, access) {
+function renderRowControls(row, rowKey, identity, access, itemId) {
   const buttons = [];
   let note = "";
   if (row.entry && row.entry.path) {
@@ -657,12 +702,19 @@ function renderRowControls(row, rowKey, identity, access) {
       ),
     );
   }
+  const active = preflightForRow(access && access.preflight, itemId, identity);
+  const activeBusy = Boolean(active && (active.pending || active.confirming || active.accepted));
+  const pendingKind = active && active.pending ? active.kind : "";
   const links = rowValueOf(row).links;
   if (links && typeof links === "object") {
-    for (const [link, label] of ROW_PREFLIGHTS) {
+    for (const [link, kind, label] of ROW_PREFLIGHTS) {
       const path = links[link];
       if (typeof path !== "string" || path === "") continue;
-      buttons.push(renderRowButton(`${rowKey}:${link}`, label, { method: "POST", path }, identity, access, false));
+      const linkAccess = activeBusy
+        ? { ...access, busy: true, pending: pendingKind === kind ? `${rowKey}:${link}` : "" }
+        : access;
+      const trigger = ` data-row-preflight="${escapeHtml(kind)}" data-preflight-row="${escapeHtml(rowKey)}"`;
+      buttons.push(renderRowButton(`${rowKey}:${link}`, label, { method: "POST", path }, identity, linkAccess, false, trigger));
     }
   }
   if (buttons.length === 0) return note;
@@ -672,7 +724,7 @@ function renderRowControls(row, rowKey, identity, access) {
 // renderRowButton renders one control a writable row offers. The control carries
 // the entry it submits and the row's identity, so the shell sends the row's own
 // write rather than a page route (KOSD-C-53).
-function renderRowButton(key, label, entry, identity, access, blocked) {
+function renderRowButton(key, label, entry, identity, access, blocked, extra = "") {
   const pending = Boolean(access && access.pending === key);
   const busy = Boolean(access && access.busy);
   const state = blocked ? ' disabled data-blocked="true"' : busy ? ` disabled${pending ? ' data-pending="true"' : ""}` : "";
@@ -682,10 +734,485 @@ function renderRowButton(key, label, entry, identity, access, blocked) {
     ` data-row-path="${escapeHtml(entry.path)}"`,
     identity.name ? ` data-name="${escapeHtml(identity.name)}"` : "",
     identity.namespace ? ` data-namespace="${escapeHtml(identity.namespace)}"` : "",
+    extra,
   ].join("");
   const text = pending ? "正在提交…" : label;
   return `<button type="button"${attributes}${state}>${escapeHtml(text)}</button>`;
 }
+
+// PREFLIGHT_LABELS name the two row preflights (APPSTORE-C-84).
+const PREFLIGHT_LABELS = { rollback: "回滚", uninstall: "卸载" };
+// RENDER_OPERATION_LABELS and IRREVERSIBLE_LABELS name the control-plane
+// operation and refusal kinds in the reader's words (KOSD-C-34, KOSD-C-120).
+const RENDER_OPERATION_LABELS = { create: "新建", update: "改写", delete: "删除" };
+const IRREVERSIBLE_LABELS = { volumeShrink: "缩容卷", volumeDelete: "删除卷", dataFormat: "数据格式变更" };
+// PREFLIGHT_WARNING_OWNED are warnings the shell states in a dedicated line, so
+// the generic warning list does not repeat them.
+const PREFLIGHT_WARNING_OWNED = new Set(["data-kept", "volumes-kept", "blocked"]);
+
+// preflightForRow resolves the preflight the page holds for one row by its
+// originating item and instance identity: a row shift from another row
+// disappearing keeps the panel, while the same instance in another item does
+// not render a duplicate operation (APPSTORE-C-84, KOSD-C-53).
+function preflightForRow(preflight, itemId, identity) {
+  if (!preflight || !preflight.identity || preflight.itemId !== itemId) return null;
+  if (preflight.identity.name !== identity.name || preflight.identity.namespace !== identity.namespace) return null;
+  return preflight;
+}
+
+// preflightAccessOf judges a preflight against the row's latest projection:
+// the same instance may lose its write entry after a refresh, and the plan must
+// not keep offering a confirmation the page no longer admits (KOSD-C-53).
+function preflightAccessOf(preflight, row, access) {
+  const writable = Boolean(row && row.writable);
+  const actionId = preflight.kind === "rollback" ? "rollback" : preflight.kind === "uninstall" ? "uninstall" : "";
+  const canConfirm = writable && actionId !== "" && permits(access, actionId);
+  let reason = "";
+  if (!writable) reason = row && row.reason ? String(row.reason) : REASON_NO_WRITABLE_ROW;
+  else if (!canConfirm) reason = REASON_NO_MODIFICATION_ENTRY;
+  return { writable, canConfirm, reason };
+}
+
+// pageHasPreflightRow reports whether the page still lists the instance the
+// preflight belongs to.
+function pageHasPreflightRow(page, preflight) {
+  const items = page && Array.isArray(page.items) ? page.items : [];
+  for (const item of items) {
+    if (!item || item.id !== preflight.itemId) continue;
+    const rows = Array.isArray(item.rows) ? item.rows : [];
+    for (let index = 0; index < rows.length; index += 1) {
+      const identity = rowIdentityOf(rows[index]);
+      if (identity.name === preflight.identity.name && identity.namespace === preflight.identity.namespace) return true;
+    }
+  }
+  return false;
+}
+
+// renderStandalonePreflight keeps an accepted result readable after the row
+// disappeared, which a completed uninstall does (APPSTORE-C-84).
+function renderStandalonePreflight(page, access) {
+  const preflight = access && access.preflight;
+  if (!preflight || !preflight.accepted) return "";
+  if (pageHasPreflightRow(page, preflight)) return "";
+  return `<div class="preflight-standalone">${renderPreflight(preflight, preflight.value || {}, { writable: false, canConfirm: false, reason: "" })}</div>`;
+}
+
+// renderPreflight renders the preview the row asked for, its refusal or
+// failure, and the confirm/cancel controls (APPSTORE-C-84, KOSD-C-120,
+// KOSD-C-122). The plan is rendered from the control plane's answer; the shell
+// never supplies a target or a resource version of its own.
+function renderPreflight(preflight, value, rowAccess = { writable: false, canConfirm: false, reason: "" }) {
+  const label = PREFLIGHT_LABELS[preflight.kind] || "操作";
+  const identity = preflight.identity || { name: "", namespace: "" };
+  const scope = [identity.namespace, identity.name].filter(Boolean).join("/");
+  const title = `${label}预检${scope ? `：${scope}` : ""}`;
+  const provenanceReady = !preflight.provenance || preflight.provenance.state === "ready";
+  const access = { ...rowAccess, canConfirm: Boolean(rowAccess && rowAccess.canConfirm) && provenanceReady };
+  const canConfirm = access.canConfirm;
+  const readonly = renderPreflightReadonly(access);
+  let body = "";
+  if (preflight.pending) {
+    body = `<p class="preflight-state" data-preflight-state="loading">正在读取${escapeHtml(label)}预检…</p>${readonly}${renderPreflightActions(preflight, label, { pending: true, canConfirm })}`;
+  } else if (preflight.failure) {
+    body = `${renderPreflightFailure(preflight.failure, preflight, label, canConfirm)}${readonly}${renderPreflightActions(preflight, label, { pending: true, canConfirm })}`;
+  } else if (preflight.answer) {
+    body = renderPreflightAnswer(preflight, value, label, access);
+  }
+  return `<section class="preflight" data-preflight-kind="${escapeHtml(preflight.kind)}" data-preflight-key="${escapeHtml(preflight.key)}"${preflight.accepted ? ' data-preflight-accepted="true"' : ""}>
+  <header class="preflight-header"><h3>${escapeHtml(title)}</h3></header>
+  ${body}
+</section>`;
+}
+
+// renderPreflightReadonly states why the latest row projection no longer
+// admits the plan's write control (KOSD-C-53).
+function renderPreflightReadonly(rowAccess) {
+  if (!rowAccess || rowAccess.canConfirm) return "";
+  const reason = rowAccess.reason || "";
+  if (!reason) return "";
+  return `<p class="reason" data-preflight-readonly="true">${escapeHtml(reason)}</p>`;
+}
+
+// renderPreflightFailure states why the preview could not be read and offers
+// the same request again only while the row still carries its write entry.
+function renderPreflightFailure(failure, preflight, label, canConfirm = true) {
+  const code = failure && failure.code ? failure.code : "internal";
+  const message = failure && failure.message ? failure.message : "预检读取失败";
+  const retry = canConfirm
+    ? `<button type="button" data-preflight-retry="${escapeHtml(preflight.key)}">重新预检</button>`
+    : "";
+  return `<section class="failure" data-preflight-failure="true" data-code="${escapeHtml(code)}">
+  <p class="message">${escapeHtml(message)}</p>
+  <p class="detail">${escapeHtml(code)}${failure && failure.stage ? ` · ${escapeHtml(failure.stage)}` : ""}</p>
+  ${retry}
+  <span class="hint">${escapeHtml(label)}预检未改变任何对象。</span>
+</section>`;
+}
+
+// renderPreflightProvenance states whether the UID and record baseline a
+// confirmation needs are ready, and how to recover when they are not
+// (KOSD-C-123).
+function renderPreflightProvenance(preflight) {
+  const provenance = preflight.provenance || { state: "ready" };
+  if (provenance.state === "reading") {
+    return `<p class="reason" data-preflight-provenance="reading">正在读取结果归属依据…</p>`;
+  }
+  if (provenance.state !== "failed") return "";
+  const failure = provenance.failure || {};
+  const code = failure.code || "internal";
+  const message = failure.message || "结果归属依据读取失败";
+  const stage = failure.stage ? ` · ${escapeHtml(failure.stage)}` : "";
+  return `<section class="failure" data-preflight-provenance="failed" data-code="${escapeHtml(code)}">
+  <p class="message">${escapeHtml(message)}</p>
+  <p class="detail">${escapeHtml(code)}${stage}</p>
+  <button type="button" data-preflight-provenance-retry="${escapeHtml(preflight.key)}">重新读取归属依据</button>
+  <span class="hint">归属依据可读前不能确认；预检未改变任何对象。</span>
+</section>`;
+}
+
+// renderPreflightAnswer renders the plan and the controls the reader decides
+// with. A refusal, a blocked uninstall or a plan without the pair a
+// confirmation needs keeps the confirm control disabled (APPSTORE-C-84).
+function renderPreflightAnswer(preflight, value, label, rowAccess = { canConfirm: false }) {
+  const answer = preflight.answer || {};
+  const plan = answer.plan && typeof answer.plan === "object" ? answer.plan : {};
+  const refusal = answer.refusal && typeof answer.refusal === "object" ? answer.refusal : null;
+  const planHTML = preflight.kind === "rollback"
+    ? renderRollbackPlan(plan, value, refusal)
+    : renderUninstallPlan(plan);
+  const blocked = preflight.kind === "uninstall" && Array.isArray(plan.blocked) && plan.blocked.length > 0;
+  const missing = preflight.kind === "rollback"
+    ? !(plan.target && typeof plan.target === "object" && plan.target.renderDigest && plan.baseline)
+    : !(typeof plan.resourceVersion === "string" && plan.resourceVersion !== "");
+  const blockMessage = refusal
+    ? ""
+    : blocked
+      ? "存在未完成项，解除阻塞前不可确认"
+      : missing
+        ? "预检缺少确认所需的摘要或对象版本，请重新预检"
+        : "";
+  const provenance = renderPreflightProvenance(preflight);
+  const confirmFailure = preflight.confirmFailure ? renderConfirmFailure(preflight.confirmFailure) : "";
+  const accepted = preflight.accepted ? renderPreflightAccepted(preflight.accepted) : "";
+  const result = preflight.result ? renderPreflightResult(preflight.result, preflight) : "";
+  const readonly = renderPreflightReadonly(rowAccess);
+  const actions = renderPreflightActions(preflight, label, {
+    canConfirm: Boolean(rowAccess && rowAccess.canConfirm),
+    cannotConfirm: Boolean(refusal || blocked || missing),
+    blockMessage,
+  });
+  return `${planHTML}${provenance}${confirmFailure}${accepted}${result}${readonly}${actions}`;
+}
+
+// renderPreflightActions renders cancel and, until an acceptance exists, the
+// confirm control. A row that lost its write entry offers no confirm or retry,
+// so an old plan cannot submit against the latest filtered projection
+// (KOSD-C-53). Cancel never sends a request (APPSTORE-C-84).
+function renderPreflightActions(preflight, label, { pending = false, canConfirm = true, cannotConfirm = false, blockMessage = "" } = {}) {
+  const confirming = Boolean(preflight.confirming);
+  const accepted = Boolean(preflight.accepted);
+  const cancel = `<button type="button" data-preflight-cancel="${escapeHtml(preflight.key)}"${confirming ? " disabled" : ""}>${accepted ? "关闭" : "取消"}</button>`;
+  let confirm = "";
+  if (canConfirm && !accepted && !pending) {
+    const disabled = cannotConfirm || confirming;
+    const text = confirming ? "正在提交…" : `确认${label}`;
+    confirm = `<button type="button" data-preflight-confirm="${escapeHtml(preflight.key)}"${disabled ? " disabled" : ""}${confirming ? ' data-pending="true"' : ""}>${escapeHtml(text)}</button>`;
+  }
+  const message = canConfirm && blockMessage && !accepted
+    ? `<p class="reason" data-preflight-blocked-reason="true">${escapeHtml(blockMessage)}</p>`
+    : "";
+  return `<div class="preflight-actions" data-preflight-actions>${confirm}${cancel}</div>${message}`;
+}
+
+// renderPreflightAccepted states that the control plane accepted the
+// confirmation. It never claims completion: progress and the terminal state are
+// read back from the page and the change history (KOSD-C-120, KOSD-C-122).
+function renderPreflightAccepted(accepted) {
+  const ref = refLabel(accepted.ref);
+  const repeated = accepted.idempotent ? "（重复提交，结果不变）" : "";
+  return `<section class="accepted" data-preflight-accepted="true" data-idempotent="${Boolean(accepted.idempotent)}">
+  <h4>已受理${escapeHtml(repeated)}</h4>
+  ${ref ? `<p class="accepted-ref">对象：${escapeHtml(ref)}</p>` : ""}
+  <p class="hint">受理不等于成功；进度与终态从控制面读回。</p>
+</section>`;
+}
+
+// PREFLIGHT_RESULT_KINDS maps a preflight to the change record that confirms
+// its terminal result; the labels name the record fields in the reader's
+// words (KOSD-C-123).
+const PREFLIGHT_RESULT_KINDS = { rollback: "userRollback", uninstall: "uninstall" };
+const CHANGE_KIND_LABELS = { userRollback: "手动回滚", uninstall: "卸载" };
+const CHANGE_STATE_LABELS = { accepted: "已受理", ready: "就绪", failed: "失败" };
+
+// renderPreflightResult renders the instance's terminal record after the row
+// leaves the installed list (APPSTORE-C-84, KOSD-C-122). It never treats an
+// empty page or a missing record as success, and keeps a failed record read as
+// a reason with a retry.
+function renderPreflightResult(result, preflight) {
+  const label = preflight.kind === "rollback" ? "回滚结果" : "卸载结果";
+  if (result.pending) {
+    return `<section class="preflight-result" data-preflight-result="loading"><h4>${escapeHtml(label)}</h4><p class="preflight-state">正在读取${escapeHtml(label)}…</p></section>`;
+  }
+  if (result.failure) {
+    const code = result.failure.code || "internal";
+    const message = result.failure.message || `${label}读取失败`;
+    const stage = result.failure.stage ? ` · ${escapeHtml(result.failure.stage)}` : "";
+    return `<section class="preflight-result" data-preflight-result="read-failed" data-preflight-result-failure="true" data-code="${escapeHtml(code)}">
+  <h4>${escapeHtml(label)}</h4>
+  <p class="message">${escapeHtml(message)}</p>
+  <p class="detail">${escapeHtml(code)}${stage}</p>
+  <button type="button" data-preflight-result-retry="${escapeHtml(preflight.key)}">重新读取${escapeHtml(label)}</button>
+</section>`;
+  }
+  const answer = result.answer || {};
+  const record = result.record || null;
+  const kind = record && typeof record.kind === "string" && record.kind
+    ? record.kind
+    : PREFLIGHT_RESULT_KINDS[preflight.kind] || "";
+  const state = record && typeof record.state === "string" ? record.state : "";
+  let resultState = "pending";
+  let title = `尚未读到${preflight.kind === "rollback" ? "回滚" : "卸载"}记录，不能确认完成`;
+  let detail = "";
+  if (state === "ready" && preflight.kind === "uninstall" && result.rowPresent) {
+    resultState = "pending";
+    title = "卸载记录已就绪，但实例尚未从列表移除";
+    detail = "控制面实例仍然存在；实例移除后再确认结果";
+  } else if (state === "ready") {
+    resultState = "ready";
+    title = preflight.kind === "rollback" ? "手动回滚完成" : "卸载完成";
+    detail = preflight.kind === "rollback"
+      ? "控制面变更记录已就绪"
+      : "控制面变更记录已就绪；卷与未接管资源保持不变";
+  } else if (state === "failed") {
+    resultState = "failed";
+    title = preflight.kind === "rollback" ? "手动回滚失败" : "卸载失败";
+    detail = record && record.reason ? String(record.reason) : "控制面未给出原因";
+  } else if (state === "accepted") {
+    resultState = "accepted";
+    title = preflight.kind === "rollback" ? "手动回滚已受理，执行中" : "卸载已受理，执行中";
+    detail = "控制面记录显示仍在执行";
+  }
+  const observed = answer.observedAt
+    ? `<span class="observed">观测于 ${escapeHtml(formatTime(answer.observedAt))}</span>`
+    : "";
+  const recordLine = record
+    ? `<p class="preflight-result-record" data-preflight-result-record="${escapeHtml(kind)}/${escapeHtml(state)}">记录：${escapeHtml(CHANGE_KIND_LABELS[kind] || kind)} · ${escapeHtml(CHANGE_STATE_LABELS[state] || state)}${record.reason ? ` · ${escapeHtml(String(record.reason))}` : ""}</p>`
+    : "";
+  const retry = resultState === "pending" || resultState === "accepted"
+    ? `<button type="button" data-preflight-result-retry="${escapeHtml(preflight.key)}">重新读取${escapeHtml(label)}</button>`
+    : "";
+  return `<section class="preflight-result" data-preflight-result="${resultState}">
+  <header class="preflight-result-header"><h4>${escapeHtml(label)}</h4>${observed}</header>
+  <p class="preflight-result-title">${escapeHtml(title)}</p>
+  ${detail ? `<p>${escapeHtml(detail)}</p>` : ""}
+  ${recordLine}
+  ${retry}
+</section>`;
+}
+
+// renderConfirmFailure states why the confirmation was refused without
+// discarding the plan the reader is looking at.
+function renderConfirmFailure(failure) {
+  const code = failure && failure.code ? failure.code : "internal";
+  const message = failure && failure.message ? failure.message : "确认失败";
+  const stage = failure && failure.stage ? ` · ${escapeHtml(failure.stage)}` : "";
+  return `<section class="failure" data-preflight-confirm-failure="true" data-code="${escapeHtml(code)}">
+  <p class="message">${escapeHtml(message)}</p>
+  <p class="detail">${escapeHtml(code)}${stage}</p>
+</section>`;
+}
+
+// renderRollbackPlan renders the target version, its digests, the manifest
+// count, config fields and the data limitation (KOSD-C-120).
+function renderRollbackPlan(plan, value, refusal) {
+  const target = plan.target && typeof plan.target === "object" ? plan.target : {};
+  const version = rollbackTargetVersion(value, target);
+  const fields = Array.isArray(target.configFields) ? target.configFields : [];
+  const parts = [
+    `<p class="preflight-target" data-preflight-target="${escapeHtml(target.definitionDigest || "")}">目标版本：${escapeHtml(version || "未给出")}</p>`,
+    `<p class="preflight-digest">目标摘要：${escapeHtml(target.definitionDigest || "未给出")}</p>`,
+    `<p class="preflight-digest">渲染摘要：${escapeHtml(target.renderDigest || "未给出")}</p>`,
+    `<p class="preflight-count">清单数：${escapeHtml(target.manifests ?? 0)}</p>`,
+    `<p class="preflight-config-fields">配置字段：${escapeHtml(fields.length ? fields.join("、") : "无")}</p>`,
+    `<p class="preflight-limit" data-preflight-limit="data-kept">不恢复卷数据：版本回滚只恢复对象与配置，不恢复卷、文件或数据库内容。</p>`,
+  ];
+  if (Array.isArray(plan.configChanges) && plan.configChanges.length > 0) parts.push(renderConfigChanges(plan.configChanges));
+  if (Array.isArray(plan.renderChanges) && plan.renderChanges.length > 0) parts.push(renderRenderChanges(plan.renderChanges));
+  if (Array.isArray(plan.irreversible) && plan.irreversible.length > 0) parts.push(renderIrreversible(plan.irreversible));
+  parts.push(renderPreflightWarnings(plan.warnings));
+  if (refusal) {
+    parts.push(`<p class="reason" data-preflight-refusal="${escapeHtml(refusal.code || "")}">${escapeHtml(refusal.reason || "回滚被拒绝")}</p>`);
+  }
+  return `<div class="preflight-plan" data-preflight-plan="rollback">${parts.join("")}</div>`;
+}
+
+// rollbackTargetVersion names the target with the row's catalogue label when
+// the target digest is the previous baseline; an unlabelled digest is shown as
+// the control plane reported it.
+function rollbackTargetVersion(value, target) {
+  const digest = target && typeof target.definitionDigest === "string" ? target.definitionDigest : "";
+  if (!digest || !value) return digest;
+  if (value.previousDigest === digest && value.previousVersion) return String(value.previousVersion);
+  if (value.currentDigest === digest && value.currentVersion) return String(value.currentVersion);
+  return digest;
+}
+
+// renderConfigChanges lists the fields the rollback rewrites. A field the
+// preflight redacted has no value to show, and the shell never fills one in
+// (KOSD-C-120).
+function renderConfigChanges(changes) {
+  const rows = changes
+    .map((change) => {
+      const field = change && change.field ? String(change.field) : "";
+      const from = change && typeof change.from === "string" ? change.from : "";
+      const to = change && typeof change.to === "string" ? change.to : "";
+      const detail = from || to ? `${from || "∅"} → ${to || "∅"}` : "值不回显";
+      return `<li data-config-field="${escapeHtml(field)}">${escapeHtml(field)}：${escapeHtml(detail)}</li>`;
+    })
+    .join("");
+  return `<section class="preflight-section" data-preflight-section="config-changes"><h4>配置差异</h4><ul class="values">${rows}</ul></section>`;
+}
+
+// renderRenderChanges lists the manifests the rollback creates, rewrites or
+// drops (KOSD-C-120).
+function renderRenderChanges(changes) {
+  const rows = changes
+    .map((change) => {
+      const object = change && change.object && typeof change.object === "object" ? change.object : {};
+      const operation = change && change.operation ? String(change.operation) : "";
+      const label = RENDER_OPERATION_LABELS[operation] || operation;
+      const fields = change && Array.isArray(change.fields) ? change.fields : [];
+      return `<li data-render-operation="${escapeHtml(operation)}">${escapeHtml(label)} ${escapeHtml(objectLabel(object))}${fields.length ? `（${escapeHtml(fields.join("、"))}）` : ""}</li>`;
+    })
+    .join("");
+  return `<section class="preflight-section" data-preflight-section="render-changes"><h4>清单差异</h4><ul class="values">${rows}</ul></section>`;
+}
+
+// renderIrreversible lists the items that refuse the rollback (KOSD-C-34).
+function renderIrreversible(items) {
+  const rows = items
+    .map((item) => {
+      const kind = item && item.kind ? String(item.kind) : "";
+      const label = IRREVERSIBLE_LABELS[kind] || kind || "不可逆项";
+      const object = item && item.object ? objectLabel(item.object) : "";
+      const detail = item && item.detail ? String(item.detail) : "";
+      return `<li data-irreversible-kind="${escapeHtml(kind)}">${escapeHtml([label, object, detail].filter(Boolean).join("："))}</li>`;
+    })
+    .join("");
+  return `<section class="preflight-section" data-preflight-section="irreversible"><h4>不可逆项</h4><ul class="values">${rows}</ul></section>`;
+}
+
+// renderUninstallPlan separates what the uninstall removes, keeps and leaves
+// untouched, and names the desktop shortcut it removes on completion
+// (KOSD-C-122).
+function renderUninstallPlan(plan) {
+  const resourceVersion = typeof plan.resourceVersion === "string" ? plan.resourceVersion : "";
+  const blocked = Array.isArray(plan.blocked) ? plan.blocked : [];
+  const parts = [
+    `<p class="preflight-resource-version" data-preflight-resource-version="${escapeHtml(resourceVersion)}">对象版本：${escapeHtml(resourceVersion || "未给出")}</p>`,
+    renderPreflightRefSection("workloads", "撤除的工作负载", plan.workloads),
+    renderPreflightRefSection("adopted", "已接管入口", plan.adopted),
+    renderPreflightRefSection("volumes", "保留卷（原有卷及其中的数据保留）", plan.volumes),
+    renderUntouchedSection(plan.untouched),
+    `<p class="preflight-limit" data-preflight-limit="shortcut">完成时移除该实例的快捷方式。</p>`,
+  ];
+  if (blocked.length > 0) {
+    parts.push(`<section class="preflight-section" data-preflight-section="blocked" data-preflight-blocked="true"><h4>未完成项</h4><p class="reason">${escapeHtml(blocked.map(objectLabel).join("、"))}</p></section>`);
+  }
+  parts.push(renderPreflightWarnings(plan.warnings));
+  return `<div class="preflight-plan" data-preflight-plan="uninstall">${parts.join("")}</div>`;
+}
+
+// renderPreflightRefSection renders one itemized reference list of the plan.
+function renderPreflightRefSection(section, title, refs) {
+  const items = (Array.isArray(refs) ? refs : [])
+    .map((ref) => `<li>${escapeHtml(objectLabel(ref))}</li>`)
+    .join("");
+  return `<section class="preflight-section" data-preflight-section="${escapeHtml(section)}"><h4>${escapeHtml(title)}</h4>${items ? `<ul class="values">${items}</ul>` : `<p class="empty">无</p>`}</section>`;
+}
+
+// renderUntouchedSection renders the resources the uninstall leaves unchanged
+// and the reason it does not touch them (KOSD-C-122).
+function renderUntouchedSection(untouched) {
+  const items = (Array.isArray(untouched) ? untouched : [])
+    .map((entry) => {
+      const object = entry && entry.object ? objectLabel(entry.object) : "";
+      const reason = entry && entry.reason ? String(entry.reason) : "";
+      return `<li>${escapeHtml(object)}${reason ? `：${escapeHtml(reason)}` : ""}</li>`;
+    })
+    .join("");
+  return `<section class="preflight-section" data-preflight-section="untouched"><h4>不修改的未接管资源</h4>${items ? `<ul class="values">${items}</ul>` : `<p class="empty">无</p>`}</section>`;
+}
+
+// renderPreflightWarnings renders the warnings the plan adds beside the
+// conditions its own sections already state (KOSD-C-62).
+function renderPreflightWarnings(warnings) {
+  const shown = (Array.isArray(warnings) ? warnings : [])
+    .filter((warning) => warning && warning.code && !PREFLIGHT_WARNING_OWNED.has(warning.code));
+  if (shown.length === 0) return "";
+  const rows = shown
+    .map((warning) => `<li data-warning-code="${escapeHtml(warning.code)}">${escapeHtml(warning.message || warning.code)}</li>`)
+    .join("");
+  return `<section class="preflight-section" data-preflight-section="warnings"><h4>预检提示</h4><ul class="values">${rows}</ul></section>`;
+}
+
+// renderRowOutcome renders the rollback and uninstall states the page read
+// back after a confirmation, keeping acceptance, progress and the terminal
+// state distinct (KOSD-C-120, KOSD-C-122).
+function renderRowOutcome(value) {
+  const parts = [];
+  if (value && value.rollback && typeof value.rollback === "object") parts.push(renderRollbackOutcome(value.rollback));
+  if (value && value.uninstall && typeof value.uninstall === "object") parts.push(renderUninstallOutcome(value.uninstall));
+  return parts.join("");
+}
+
+// renderRollbackOutcome renders the user rollback's acceptance, completion or
+// failure. The page never reports a completed rollback as a success.
+function renderRollbackOutcome(rollback) {
+  const failed = typeof rollback.failed === "string" ? rollback.failed : "";
+  const completedAt = rollback.completedAt ? formatTime(rollback.completedAt) : "";
+  const acceptedAt = rollback.acceptedAt ? formatTime(rollback.acceptedAt) : "";
+  let state = "accepted";
+  let title = "手动回滚已受理，等待就绪";
+  let detail = acceptedAt ? `受理于 ${acceptedAt}` : "";
+  if (failed) {
+    state = "failed";
+    title = "手动回滚失败";
+    detail = failed;
+  } else if (completedAt) {
+    state = "ready";
+    title = "手动回滚成功";
+    detail = `完成于 ${completedAt}`;
+  } else if (!acceptedAt) {
+    title = "手动回滚记录";
+    detail = "";
+  }
+  return `<section class="outcome" data-outcome="rollback" data-outcome-state="${state}">
+  <h3>${escapeHtml(title)}</h3>
+  ${rollback.target ? `<p>目标摘要：${escapeHtml(rollback.target)}</p>` : ""}
+  ${rollback.baseline ? `<p>生效摘要：${escapeHtml(rollback.baseline)}</p>` : ""}
+  ${detail ? `<p>${escapeHtml(detail)}</p>` : ""}
+</section>`;
+}
+
+// renderUninstallOutcome renders an uninstall still in progress or blocked:
+// a block lists the unfinished items and never claims success (KOSD-C-122).
+function renderUninstallOutcome(uninstall) {
+  const blocked = Array.isArray(uninstall.blocked) ? uninstall.blocked : [];
+  const stalled = Boolean(uninstall.stalled);
+  const since = uninstall.blockedSince ? formatTime(uninstall.blockedSince) : "";
+  const state = blocked.length > 0 ? "blocked" : "accepted";
+  const title = blocked.length > 0 ? "卸载阻塞，尚未完成" : "卸载已受理，等待完成";
+  const details = [];
+  if (blocked.length > 0) details.push(`未完成项：${blocked.map(objectLabel).join("、")}`);
+  if (since) details.push(`阻塞始于 ${since}`);
+  if (stalled) details.push("已超过等待窗口");
+  return `<section class="outcome" data-outcome="uninstall" data-outcome-state="${state}">
+  <h3>${escapeHtml(title)}</h3>
+  ${details.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}
+</section>`;
+}
+
 
 // changesForRow reports whether the history the page holds belongs to this
 // row: the item and index name the row, and the recorded instance identity
@@ -733,7 +1260,9 @@ function renderChangesResult(changes, key) {
 // The removal button appears only for a role the action admits (KOSD-C-59).
 function renderEntries(item, access) {
   const entries = Array.isArray(item.value) ? item.value : [];
-  if (entries.length === 0) return `<p class="empty">${EMPTY}</p>`;
+  if (entries.length === 0) {
+    return `<p class="empty" data-empty="entries">${escapeHtml(emptyStateText(item, access, EMPTY))}</p>`;
+  }
   const canRemove = permits(access, item.action);
   const rows = entries
     .map((entry) => {

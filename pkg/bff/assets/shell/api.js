@@ -36,8 +36,8 @@ export function cookieValue(cookie, name) {
 // createApi binds the client to one fetch and one document. Both are injected
 // so the shell can be exercised without a browser.
 export function createApi({ fetch: doFetch, document }) {
-  async function request(method, path, body) {
-    const headers = { Accept: "application/json" };
+  async function request(method, path, body, extraHeaders = {}) {
+    const headers = { Accept: "application/json", ...(extraHeaders || {}) };
     const init = { method, headers, credentials: "same-origin" };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -65,7 +65,7 @@ export function createApi({ fetch: doFetch, document }) {
 
   return {
     get: (path) => request("GET", path),
-    write: (method, path, body) => request(method, path, body),
+    write: (method, path, body, headers) => request(method, path, body, headers),
     session: () => request("GET", "/api/v1/auth/session"),
     login: (username, password) => request("POST", "/api/v1/auth/login", { username, password }),
     logout: () => request("POST", "/api/v1/auth/logout"),
