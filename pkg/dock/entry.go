@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
 	"github.com/tsic404/kosd/pkg/endpoint"
@@ -62,6 +64,76 @@ func SpecOf(object *unstructured.Unstructured) (Spec, error) {
 	return spec, nil
 }
 
+// ApplicationReference is the complete declarative reference a desktop entry
+// stores in spec.applicationRef (DASH-C-30, KOSD-C-97). The fixed user write
+// path records it when the entry is pinned; the controller only reads it.
+type ApplicationReference struct {
+	// Group is the kernel API group of the referenced Application.
+	Group string
+	// Kind is the referenced class, always the kernel Application.
+	Kind string
+	// Namespace is the referenced Application's namespace, always the entry's.
+	Namespace string
+	// Name is the referenced Application's name.
+	Name string
+	// UID is the referenced Application's identity at pin time.
+	UID string
+	// ResourceVersion is the referenced object's version at pin time; it is
+	// the basis for introduction admission (KOSD-C-97).
+	ResourceVersion string
+}
+
+// ApplicationReferenceOf reads spec.applicationRef from a stored entry and
+// reports whether it is the complete reference DASH-C-30 requires: every field
+// is a non-empty string and it names the kernel Application in the entry's own
+// namespace. Any other shape is a legacy reference the controller never
+// deletes or rebinds (ADR-059).
+func ApplicationReferenceOf(entry *unstructured.Unstructured) (ApplicationReference, bool) {
+	raw, found, err := unstructured.NestedMap(entry.Object, "spec", "applicationRef")
+	if err != nil || !found {
+		return ApplicationReference{}, false
+	}
+	text := func(key string) (string, bool) {
+		value, ok := raw[key].(string)
+		return value, ok && strings.TrimSpace(value) != ""
+	}
+	var reference ApplicationReference
+	var ok bool
+	if reference.Group, ok = text("group"); !ok {
+		return ApplicationReference{}, false
+	}
+	if reference.Kind, ok = text("kind"); !ok {
+		return ApplicationReference{}, false
+	}
+	if reference.Namespace, ok = text("namespace"); !ok {
+		return ApplicationReference{}, false
+	}
+	if reference.Name, ok = text("name"); !ok {
+		return ApplicationReference{}, false
+	}
+	if reference.UID, ok = text("uid"); !ok {
+		return ApplicationReference{}, false
+	}
+	if reference.ResourceVersion, ok = text("resourceVersion"); !ok {
+		return ApplicationReference{}, false
+	}
+	if reference.Group != api.Group || reference.Kind != ApplicationKind ||
+		reference.Namespace != entry.GetNamespace() {
+		return ApplicationReference{}, false
+	}
+	// spec.application may remain for display, but when present it must name
+	// the same application the reference binds (DASH-C-30). An absent field is
+	// the only accepted default: a stored empty or whitespace-only value is an
+	// inconsistent legacy field, so the entry stays unverifiable and is never
+	// automatically deleted.
+	if application, found, err := unstructured.NestedString(entry.Object, "spec", "application"); err != nil {
+		return ApplicationReference{}, false
+	} else if found && application != reference.Name {
+		return ApplicationReference{}, false
+	}
+	return reference, true
+}
+
 // Launch is the entry an application is opened through (C-30). The endpoint is
 // read at resolve time, so its address follows the endpoint and not the entry.
 type Launch struct {
@@ -98,17 +170,24 @@ func Resolve(entry *unstructured.Unstructured, application *unstructured.Unstruc
 		return View{}, err
 	}
 	view := View{Ref: write.RefOf(entry), Spec: spec}
-	if spec.Application == "" {
+	// A complete reference binds the application this entry pinned; the display
+	// application field is optional (DASH-C-30). Prefer the verified reference
+	// name so resolution does not depend on that display field.
+	applicationName := spec.Application
+	if reference, ok := ApplicationReferenceOf(entry); ok {
+		applicationName = reference.Name
+	}
+	if applicationName == "" {
 		view.Reason = "条目未声明所属应用"
 		return view, nil
 	}
-	if reason := UnavailableReason(application, spec.Application); reason != "" {
+	if reason := UnavailableReason(application, applicationName); reason != "" {
 		view.Reason = reason
 		return view, nil
 	}
-	target := selectEndpoint(spec.Launch, spec.Application, endpoints)
+	target := selectEndpoint(spec.Launch, applicationName, endpoints)
 	if target == nil {
-		view.Reason = "应用 " + spec.Application + " 没有可用入口"
+		view.Reason = "应用 " + applicationName + " 没有可用入口"
 		return view, nil
 	}
 	address, err := addressOf(target)

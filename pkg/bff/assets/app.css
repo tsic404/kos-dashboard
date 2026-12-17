@@ -1255,7 +1255,11 @@ body {
 .desktop-shortcuts {
   position: relative;
   z-index: 1;
-  width: max-content;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0 16px;
+  width: 100%;
   max-width: 100%;
 }
 
@@ -1954,4 +1958,154 @@ body {
 .launcher-header button {
   white-space: nowrap;
   border-radius: 7px;
+}
+
+/* Anonymous legacy removal: the desktop management area and the panel opened
+   for one selected blocked instance (DASH-C-84, DASH-C-88). */
+.legacy-removal {
+  display: grid;
+  gap: 8px;
+  width: min(100%, 360px);
+  margin-top: 24px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--glass-solid);
+  color: var(--text);
+  font-size: 0.82rem;
+  box-shadow: 0 6px 18px #1627421f;
+}
+
+.legacy-removal .legacy-header h3 {
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.legacy-removal .legacy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.legacy-removal small {
+  color: var(--muted);
+}
+
+.legacy-removal .notice,
+.preflight .notice,
+.outcome .notice {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--layer);
+  font-size: 0.82rem;
+}
+
+.legacy-removal .notice b,
+.preflight .notice b,
+.outcome .notice b {
+  display: block;
+}
+
+.legacy-removal .notice.warn,
+.preflight .notice.warn,
+.outcome .notice.warn {
+  border-left-color: var(--warn);
+}
+
+.legacy-removal .notice.error,
+.preflight .notice.error,
+.outcome .notice.error {
+  border-left-color: var(--bad);
+}
+
+.legacy-removal .notice.done,
+.preflight .notice.done,
+.outcome .notice.done {
+  border-left-color: var(--ok);
+}
+
+.legacy-removal .legacy-choices {
+  display: grid;
+  gap: 6px;
+}
+
+.legacy-removal .legacy-choice {
+  min-height: 40px;
+  text-align: left;
+}
+
+.legacy-removal .legacy-confirm {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--layer);
+}
+
+.legacy-removal .legacy-confirm h3 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.legacy-removal .legacy-confirm p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.legacy-removal .legacy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.legacy-removal .legacy-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--ink);
+}
+
+.legacy-removal .legacy-back {
+  margin: 0;
+}
+
+.legacy-removal .legacy-back button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.legacy-manage {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.legacy-manage p {
+  margin: 0;
+  color: var(--warn);
+}
+
+@media (max-width: 760px) {
+  .desktop-shortcuts {
+    display: block;
+  }
+
+  .legacy-removal {
+    width: auto;
+    margin: 0 12px 12px;
+  }
+
+  .legacy-removal .legacy-choice,
+  .legacy-removal button {
+    min-height: 44px;
+  }
 }

@@ -1,16 +1,17 @@
 # tests/acceptance
 
-验收用例的可执行形式。目录名等于设计仓 `03-acceptance.md` 的用例编号，一个目录一个用例。
+验收用例的可执行形式。目录按被验证的行为命名，设计条目在下表映射，一个目录一个用例。
 
 设计依据：`tsic/kos-design` 仓的 `kos-dashboard/`。用例共用 kosd 的验收装配包
-`github.com/tsic404/kosd/tests/acceptance/harness`：它启动一次性的 API server（envtest），
+`github.com/tsic404/kosd/tests/integration/harness`：它启动一次性的 API server（envtest），
 安装内核对象类，并把控制面、账号表面与页面表面组合成浏览器要访问的那一个控制面。
 
 ## 用例
 
 | 目录 | 设计条目 | 项目 |
 |---|---|---|
-| `DASH-TC-1/` | DASH-AC-1 / DASH-TC-1 桌面页逐项读取 | 本仓 |
+| `desktop_page_reads_every_source/` | DASH-AC-1 / DASH-TC-1 桌面页逐项读取 | 本仓 |
+| `desktop_uninstall_cleans_entries/` | DASH-AC-66 / DASH-TC-138 应用卸载清理桌面条目 | 本仓 |
 | `DASH-TC-59/` | DASH-AC-29 / DASH-TC-59 删除桌面条目不卸载 | 本仓 |
 | `DASH-TC-60/` | DASH-AC-29 / DASH-TC-60 下游改名后条目保持 | 本仓 |
 | `DASH-TC-61/` | DASH-AC-30 / DASH-TC-61 关闭全部窗口 | 本仓 |
@@ -69,5 +70,5 @@ make acceptance   # 一条命令跑本目录全部用例，需要 KUBEBUILDER_AS
 `make acceptance` 会先下载并校验 envtest 资产。只想跑一个用例时：
 
 ```sh
-KUBEBUILDER_ASSETS=$PWD/bin/envtest go test ./tests/acceptance/DASH-TC-1/ -count=1 -v
+KUBEBUILDER_ASSETS=$PWD/bin/envtest go test ./tests/acceptance/desktop_page_reads_every_source/ -count=1 -v
 ```

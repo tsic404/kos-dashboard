@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -74,13 +75,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, http.StatusBadRequest, "invalid_request", "登录请求体无法读取", "validate")
 		return
 	}
-	status, contentType, payload, err := s.call(r.Context(), http.MethodPost, "/api/v1/auth/login", body)
+	status, header, payload, err := s.callWithTokenResponse(r.Context(), http.MethodPost, "/api/v1/auth/login", body, "")
 	if err != nil {
 		writeFailure(w, http.StatusBadGateway, "internal", "控制面不可达："+err.Error(), "read")
 		return
 	}
 	if status < 200 || status > 299 {
-		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Type", header.Get("Content-Type"))
 		w.WriteHeader(status)
 		_, _ = w.Write(payload)
 		return
@@ -107,6 +108,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, http.StatusInternalServerError, "internal", "CSRF 令牌无法生成", "write")
 		return
 	}
+	// The control plane's __Host-kos_console_session Set-Cookie reaches the
+	// browser unchanged on the same successful login that establishes the BFF
+	// session (DASH-C-89, KOSD-C-136).
+	relayConsoleSessionCookie(w, header)
 	answer["csrfToken"] = csrf
 	writeJSON(w, http.StatusOK, answer)
 }
@@ -122,17 +127,20 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	// The account is resolved before the session ends, because the control
 	// plane refuses a read with a revoked token.
 	account, accountErr := s.accountOf(r.Context(), token)
-	status, contentType, payload, err := s.callWithToken(r.Context(), http.MethodPost, "/api/v1/auth/logout", nil, token)
+	status, header, payload, err := s.callWithTokenResponse(r.Context(), http.MethodPost, "/api/v1/auth/logout", nil, token)
 	if err != nil {
 		writeFailure(w, http.StatusBadGateway, "internal", "控制面不可达："+err.Error(), "read")
 		return
 	}
 	if status >= 300 {
-		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Type", header.Get("Content-Type"))
 		w.WriteHeader(status)
 		_, _ = w.Write(payload)
 		return
 	}
+	// Signing out still revokes the kosd session; its clearing Set-Cookie for
+	// the original console cookie reaches the browser unchanged (DASH-C-89).
+	relayConsoleSessionCookie(w, header)
 	// Signing out ends every application window and token the account holds
 	// (KOSD-C-75).
 	if accountErr == nil {
@@ -143,6 +151,19 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	s.windows.drop(s.conversationOf(r))
 	s.clearSession(w)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// relayConsoleSessionCookie hands kosd's Set-Cookie for the original console
+// session cookie to the browser verbatim; the BFF neither re-signs nor rewrites
+// it and does not relay unrelated cookies (DASH-C-89, KOSD-C-136).
+func relayConsoleSessionCookie(w http.ResponseWriter, header http.Header) {
+	for _, value := range header.Values("Set-Cookie") {
+		name, _, ok := strings.Cut(value, "=")
+		if !ok || name != consoleSessionCookieName {
+			continue
+		}
+		w.Header().Add("Set-Cookie", value)
+	}
 }
 
 // sessionToken reads the control-plane token out of the sealed cookie. The

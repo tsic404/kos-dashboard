@@ -139,6 +139,7 @@ function surfaces(overrides = {}) {
     "GET /api/v1/auth/session": () => reply(200, { username: "owner", role: "Owner" }),
     "GET /api/v1/pages": () => reply(200, registry),
     "GET /api/v1/desktop": () => reply(200, desktopPage),
+    "POST /api/v1/desktop-entries/legacy-removal/selections:read": () => reply(200, { selections: [] }),
     "GET /api/v1/apps": () => reply(200, { items: [filesApp], notReady: [] }),
     "GET /api/v1/dock": () => reply(200, dockView),
     "GET /api/v1/launcher": () => reply(200, launcherView),
@@ -291,8 +292,11 @@ test("frame 无法运行进入错误态，错误窗口提供重启与关闭；�
   assert.match(root.innerHTML, /data-taskbar-window="window-1"/);
 
   // No window interaction touches a lifecycle route: the only writes are the
-  // window session's own (DASH-C-30).
-  const writes = calls.filter((call) => call.method !== "GET");
+  // window session's own (DASH-C-30). The desktop's legacy-removal selection
+  // read is a read-only POST issued at startup (DASH-C-86).
+  const writes = calls.filter(
+    (call) => call.method !== "GET" && call.path !== "/api/v1/desktop-entries/legacy-removal/selections:read",
+  );
   assert.ok(
     writes.every((call) => call.path.startsWith("/api/v1/desktop/") || call.path.startsWith("/api/v1/windows/")),
     "窗口交互触发了窗口会话之外的写入",

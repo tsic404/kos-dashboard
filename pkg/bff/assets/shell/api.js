@@ -16,7 +16,11 @@ export class Failure extends Error {
     this.code = error.code || "internal";
     this.stage = error.stage || "";
     this.retryable = Boolean(error.retryable);
-    this.requiresUserAction = Boolean(error.requiresUserAction);
+    // The control plane names the user-action flag in snake_case
+    // (KOSD-C-135); the older camelCase field stays readable for the shell's
+    // own refusals.
+    this.requiresUserAction = Boolean(error.requires_user_action ?? error.requiresUserAction);
+    this.sideEffects = typeof error.sideEffects === "string" ? error.sideEffects : "";
   }
 }
 

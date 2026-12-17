@@ -92,6 +92,7 @@ function surfaces(overrides = {}) {
     "GET /api/v1/auth/session": () => reply(200, { username: "owner", role: "Owner" }),
     "GET /api/v1/pages": () => reply(200, registry),
     "GET /api/v1/desktop": () => reply(200, desktopPage),
+    "POST /api/v1/desktop-entries/legacy-removal/selections:read": () => reply(200, { selections: [] }),
     "GET /api/v1/apps": () => reply(200, appsAnswer),
     "GET /api/v1/dock": () => reply(200, dockView),
     "GET /api/v1/launcher": () => reply(200, launcherView),
