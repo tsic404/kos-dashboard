@@ -371,6 +371,97 @@ tbody tr:last-child td {
   font-size: 0.9rem;
 }
 
+.preflight,
+.outcome {
+  margin-top: 0.4rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.preflight-header h3,
+.outcome h3 {
+  margin: 0 0 0.35rem;
+  font-size: 0.9rem;
+}
+
+.preflight-plan,
+.preflight-section {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.875rem;
+}
+
+.preflight-section h4,
+.preflight-plan h4 {
+  margin: 0.4rem 0 0.2rem;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.preflight .preflight-limit {
+  margin: 0.35rem 0;
+  color: var(--warning);
+  font-size: 0.8rem;
+}
+
+.preflight-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+}
+
+.outcome {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.outcome p {
+  margin: 0.2rem 0;
+}
+
+.preflight-standalone {
+  margin-top: 0.75rem;
+}
+
+.preflight .accepted {
+  margin-top: 0.5rem;
+}
+
+.preflight-result {
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.preflight-result-header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.preflight-result h4 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.preflight-result-title {
+  margin: 0.35rem 0 0;
+  font-weight: 600;
+}
+
+.preflight-result-record {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.preflight-result button {
+  margin-top: 0.4rem;
+}
+
+
 .read-state {
   min-width: 2.5rem;
   font-size: 0.75rem;

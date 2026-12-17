@@ -54,6 +54,9 @@ export function createApp({
   container = null,
   window: hostWindow = null,
   location = null,
+  // preflightPollMs bounds how long an accepted preflight waits for the next
+  // browser event before it reads its result again.
+  preflightPollMs = 2000,
   // liveness overrides the frame host's wait for the handshake and for the
   // application's next `alive`; the defaults are the contract's own (DASH-C-74).
   liveness = {},
@@ -112,6 +115,10 @@ export function createApp({
     // changes is the one instance history the page is showing, keyed by the row
     // that asked for it (APPSTORE-C-84).
     changes: null,
+    // preflight is the one row preflight the page is showing: the plan it read,
+    // the row it belongs to, and the acceptance the confirm control produced
+    // (APPSTORE-C-84, KOSD-C-120, KOSD-C-122).
+    preflight: null,
     // The tray's panel, its last read of the notification centre and the
     // appearance the browser shows (DASH-C-79, DASH-C-81).
     trayOpen: false,
@@ -161,6 +168,7 @@ export function createApp({
   let layoutWrite = null;
   let pendingLayout = null;
   let isWritingLayout = false;
+  let preflightPoll = null;
   // sessionEpoch changes whenever the session ends, so a write started for one
   // session cannot settle the next session's layout state.
   let sessionEpoch = 0;
@@ -285,6 +293,8 @@ export function createApp({
     state.page = null;
     state.answer = null;
     state.changes = null;
+    state.preflight = null;
+    clearPreflightPoll();
     if (!findPage(state.registry, pageId)) {
       state.error = pageNotFound();
       render();
@@ -352,6 +362,8 @@ export function createApp({
     state.pending = null;
     state.answer = null;
     state.changes = null;
+    state.preflight = null;
+    clearPreflightPoll();
     state.trayOpen = false;
     state.trayCenter = null;
     state.trayError = null;
@@ -1368,6 +1380,506 @@ export function createApp({
     return Boolean(current && current.ticket === ticket);
   }
 
+  // rowAt finds the row a preflight trigger names. The key carries the item and
+  // index the row was rendered at, so the request uses the instance identity
+  // the row itself carries (KOSD-C-53, APPSTORE-C-84).
+  function rowAt(page, rowKey) {
+    const items = page && Array.isArray(page.items) ? page.items : [];
+    for (const item of items) {
+      const prefix = `row:${item.id}:`;
+      if (!rowKey.startsWith(prefix)) continue;
+      const index = Number(rowKey.slice(prefix.length));
+      const rows = Array.isArray(item.rows) ? item.rows : [];
+      if (!Number.isInteger(index) || index < 0 || index >= rows.length) return null;
+      const record = rows[index];
+      const value = record && record.value && typeof record.value === "object" && !Array.isArray(record.value)
+        ? record.value
+        : {};
+      return { item, index, row: record, value };
+    }
+    return null;
+  }
+
+  // preflightRow resolves the row the preflight still owns in the latest
+  // projection by instance identity, not by the index at open time: removing
+  // an earlier row must not make a blocked target look gone or bind another
+  // instance (KOSD-C-53, KOSD-C-122).
+  function preflightRow(page, preflight) {
+    if (!page || !preflight || !preflight.identity) return null;
+    const items = Array.isArray(page.items) ? page.items : [];
+    for (const item of items) {
+      if (!item || (preflight.itemId && item.id !== preflight.itemId)) continue;
+      const rows = Array.isArray(item.rows) ? item.rows : [];
+      for (let index = 0; index < rows.length; index += 1) {
+        const record = rows[index];
+        const value = record && record.value && typeof record.value === "object" && !Array.isArray(record.value)
+          ? record.value
+          : {};
+        if (value.name !== preflight.identity.name || value.namespace !== preflight.identity.namespace) continue;
+        return { item, index, row: record, value };
+      }
+    }
+    return null;
+  }
+
+  // openPreflight reads one row preflight. It keeps the plan the control plane
+  // answered instead of discarding it on a non-acceptance, and its ticket makes
+  // a late answer from a superseded trigger drop instead of replacing the plan
+  // the reader is looking at (APPSTORE-C-84, KOSD-C-120, KOSD-C-122).
+  async function openPreflight({ kind, rowKey, itemId, path, name, namespace, value }) {
+    const page = state.page;
+    if (!page || !state.session || !rowKey || !path) return;
+    const key = `${rowKey}:${kind}`;
+    const current = state.preflight;
+    if (current && current.pending && current.pageId === page.id && current.key === key) return;
+    clearPreflightPoll();
+    const preflight = {
+      key,
+      rowKey,
+      itemId,
+      pageId: page.id,
+      kind,
+      identity: { name, namespace },
+      path,
+      value: value || {},
+      uid: value && (value.instanceUID || value.uid) || "",
+      ticket: {},
+      pending: true,
+      answer: null,
+      failure: null,
+      confirming: false,
+      confirmFailure: null,
+      accepted: null,
+      result: null,
+      baseline: null,
+      provenance: { state: "reading", failure: null },
+    };
+    state.preflight = preflight;
+    render();
+    await loadPreflight(preflight);
+  }
+
+  // readPreflightBaseline captures the records that already existed before
+  // this confirmation. A same-name predecessor's terminal record must never be
+  // attributed to the new instance, and only a record created after this
+  // baseline can belong to the confirmation (KOSD-C-123).
+  async function readPreflightBaseline(preflight, epoch) {
+    const path = changesPath(preflight.identity.name, preflight.identity.namespace);
+    if (path === "") return { ok: false, failure: refusal("没有可用的变更记录地址") };
+    try {
+      const answer = await api.get(path);
+      const items = answer && Array.isArray(answer.items) ? answer.items : [];
+      return {
+        ok: true,
+        ids: new Set(items.map((item) => item && item.id).filter((id) => typeof id === "string" && id !== "")),
+      };
+    } catch (failure) {
+      if (failure && failure.status === 401 && sessionEpoch === epoch) forgetSession();
+      return { ok: false, failure: failure || refusal("变更记录读取失败") };
+    }
+  }
+
+  // readPreflightUID captures the instance identity before a confirmation
+  // removes it. Change records outlive the instance name, so a result can be
+  // attributed to this confirmation only by the UID it was written for
+  // (KOSD-C-123).
+  async function readPreflightUID(preflight, epoch) {
+    const path = `/api/v1/resources/Application/${encodeURIComponent(preflight.identity.name)}?namespace=${encodeURIComponent(preflight.identity.namespace)}`;
+    try {
+      const answer = await api.get(path);
+      const object = answer && answer.object;
+      const metadata = object && object.metadata;
+      if (metadata && typeof metadata.uid === "string" && metadata.uid !== "") {
+        return { ok: true, uid: metadata.uid };
+      }
+      return { ok: false, failure: refusal("没有读到实例 UID，无法归属本次结果") };
+    } catch (failure) {
+      if (failure && failure.status === 401 && sessionEpoch === epoch) forgetSession();
+      return { ok: false, failure: failure || refusal("实例 UID 读取失败") };
+    }
+  }
+
+  // loadPreflightProvenance reads the UID and the record baseline before the
+  // confirmation is offered. While either read is pending, or after one fails,
+  // no confirm control is rendered and no write can be submitted; a failure
+  // carries its reason and a retry for the same plan (KOSD-C-123).
+  async function loadPreflightProvenance(preflight) {
+    preflight.provenance = { state: "reading", failure: null };
+    preflight.confirmFailure = null;
+    render();
+    const epoch = sessionEpoch;
+    const [baseline, uid] = await Promise.all([
+      readPreflightBaseline(preflight, epoch),
+      preflight.uid ? Promise.resolve({ ok: true, uid: preflight.uid }) : readPreflightUID(preflight, epoch),
+    ]);
+    if (state.preflight !== preflight) {
+      render();
+      return undefined;
+    }
+    if (!baseline.ok || !uid.ok || !uid.uid) {
+      preflight.provenance = {
+        state: "failed",
+        failure: baseline.failure || uid.failure || refusal("没有读到实例 UID，无法归属本次结果"),
+      };
+    } else {
+      preflight.baseline = baseline.ids;
+      preflight.uid = uid.uid;
+      preflight.provenance = { state: "ready", failure: null };
+    }
+    render();
+    return undefined;
+  }
+
+  // loadPreflight sends the preflight request and stores its plan or refusal.
+  async function loadPreflight(preflight) {
+    const epoch = sessionEpoch;
+    try {
+      const answer = await api.write("POST", preflight.path);
+      if (state.preflight !== preflight || sessionEpoch !== epoch) return;
+      preflight.answer = answer;
+      preflight.pending = false;
+      if (!answer || !answer.refusal) {
+        await loadPreflightProvenance(preflight);
+        return;
+      }
+      preflight.provenance = { state: "ready", failure: null };
+    } catch (failure) {
+      if (sessionEpoch !== epoch || state.preflight !== preflight) return;
+      preflight.pending = false;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      preflight.provenance = { state: "ready", failure: null };
+      preflight.failure = failure;
+    }
+    render();
+  }
+
+  // retryPreflight repeats a failed preflight read for the same row.
+  function retryPreflight(key) {
+    const current = state.preflight;
+    if (!current || current.key !== key || current.pending) return undefined;
+    clearPreflightPoll();
+    const next = {
+      ...current,
+      ticket: {},
+      pending: true,
+      answer: null,
+      failure: null,
+      confirming: false,
+      confirmFailure: null,
+      accepted: null,
+      result: null,
+      baseline: null,
+      provenance: { state: "reading", failure: null },
+    };
+    state.preflight = next;
+    render();
+    return loadPreflight(next);
+  }
+
+  // cancelPreflight closes the plan without submitting anything; a response
+  // still in flight is dropped by the ticket check.
+  function cancelPreflight(key) {
+    const current = state.preflight;
+    if (!current || current.key !== key || current.confirming) return undefined;
+    clearPreflightPoll();
+    state.preflight = null;
+    render();
+    return undefined;
+  }
+
+  // confirmPreflight submits the confirmed plan through the page action the
+  // projection declared: rollback travels as an action request naming both
+  // digests, uninstall as the addressed application delete carrying the
+  // resourceVersion as If-Match (APPSTORE-C-84, KOSD-C-120, KOSD-C-122).
+  async function confirmPreflight(key) {
+    const epoch = sessionEpoch;
+    const page = state.page;
+    const preflight = state.preflight;
+    if (!page || !preflight || preflight.key !== key) return;
+    if (preflight.pending || preflight.confirming || preflight.accepted) return;
+    const answer = preflight.answer;
+    if (!answer || answer.refusal) return;
+    if (!preflight.provenance || preflight.provenance.state !== "ready") {
+      preflight.confirmFailure = preflight.provenance && preflight.provenance.failure
+        ? preflight.provenance.failure
+        : refusal("结果归属依据尚未就绪，请稍候");
+      render();
+      return;
+    }
+    const currentRow = preflightRow(page, preflight);
+    if (!currentRow) {
+      preflight.confirmFailure = refusal("该实例已不在当前列表或已失效，请重新预检");
+      render();
+      return;
+    }
+    if (!currentRow.row || !currentRow.row.writable) {
+      const reason = currentRow.row && currentRow.row.reason ? currentRow.row.reason : "当前会话无权修改该目标";
+      preflight.confirmFailure = refusal(reason);
+      render();
+      return;
+    }
+    const actionId = preflight.kind === "rollback" ? "rollback" : preflight.kind === "uninstall" ? "uninstall" : "";
+    const action = (page.actions || []).find((candidate) => candidate && candidate.id === actionId);
+    let request = null;
+    try {
+      if (!action || !action.entry || !action.entry.path) throw refusal("页面没有声明该动作");
+      request = preflightRequest(preflight, action);
+    } catch (failure) {
+      preflight.confirmFailure = failure;
+      render();
+      return;
+    }
+    preflight.confirming = true;
+    preflight.confirmFailure = null;
+    state.error = null;
+    render();
+    try {
+      const result = await api.write(request.method, request.path, request.body, request.headers);
+      if (state.preflight !== preflight || sessionEpoch !== epoch) return;
+      if (!result || result.accepted !== true) {
+        preflight.confirming = false;
+        preflight.confirmFailure = refusal("控制面未受理该操作");
+        render();
+        return;
+      }
+      if (result.application && typeof result.application.uid === "string" && result.application.uid) {
+        preflight.uid = result.application.uid;
+      }
+      preflight.result = null;
+      preflight.accepted = { idempotent: Boolean(result.idempotent), ref: result.ref || null };
+      state.answer = { actionId: key, idempotent: Boolean(result.idempotent), ref: result.ref || null };
+    } catch (failure) {
+      if (sessionEpoch !== epoch || state.preflight !== preflight) return;
+      preflight.confirming = false;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      preflight.confirmFailure = failure;
+      render();
+      return;
+    }
+    preflight.confirming = false;
+    render();
+    await refresh(page.id);
+    schedulePreflightResultPoll(preflight);
+  }
+
+  // attributableRecord picks one new record carrying the instance UID read
+  // before confirmation and absent from the baseline, preferring the
+  // lifecycle terminal state over accepted regardless of same-time ordering.
+  // A same-name predecessor's record, or an earlier record of this instance,
+  // can never be shown as this result or stop the result read (KOSD-C-123).
+  function attributableRecord(preflight, answer) {
+    const baseline = preflight.baseline;
+    const uid = preflight.uid;
+    if (!baseline || !uid) return null;
+    const kind = preflight.kind === "rollback" ? "userRollback" : "uninstall";
+    const items = answer && Array.isArray(answer.items) ? answer.items : [];
+    const terminal = [];
+    let accepted = null;
+    for (const item of items) {
+      if (!item || item.kind !== kind || item.instanceUID !== uid) continue;
+      if (typeof item.id !== "string" || item.id === "" || baseline.has(item.id)) continue;
+      if (item.instance) {
+        if (item.instance.name !== preflight.identity.name || item.instance.namespace !== preflight.identity.namespace) continue;
+      }
+      if (item.state === "ready" || item.state === "failed") terminal.push(item);
+      else if (item.state === "accepted") accepted = item;
+    }
+    if (terminal.length === 0) return accepted;
+    return terminal.find((item) => item.state === "failed") || terminal[terminal.length - 1];
+  }
+
+  // readPreflightResult reads the instance's change history after the row left
+  // the installed list, so the same session reads the terminal result instead
+  // of inferring success from an empty list (APPSTORE-C-84, KOSD-C-123).
+  async function readPreflightResult(preflight) {
+    const epoch = sessionEpoch;
+    const path = changesPath(preflight.identity.name, preflight.identity.namespace);
+    if (path === "") return;
+    const ticket = {};
+    preflight.result = { ticket, pending: true, answer: null, failure: null };
+    render();
+    try {
+      const answer = await api.get(path);
+      if (state.preflight !== preflight || preflight.result.ticket !== ticket || sessionEpoch !== epoch) return;
+      const record = attributableRecord(preflight, answer);
+      preflight.result = {
+        ticket,
+        pending: false,
+        answer,
+        record,
+        rowPresent: Boolean(preflightRow(state.page, preflight)),
+        kind: preflight.kind,
+        failure: null,
+      };
+    } catch (failure) {
+      if (sessionEpoch !== epoch || state.preflight !== preflight || preflight.result.ticket !== ticket) return;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      preflight.result = { ticket, pending: false, answer: null, failure };
+    }
+    render();
+  }
+
+  // clearPreflightPoll stops the accepted preflight's next result read.
+  function clearPreflightPoll() {
+    if (preflightPoll !== null) {
+      clearTimeout(preflightPoll);
+      preflightPoll = null;
+    }
+  }
+
+  // schedulePreflightResultPoll keeps an accepted preflight reading until its
+  // own terminal result, even when no browser event or page refresh arrives
+  // (KOSD-C-123).
+  function schedulePreflightResultPoll(preflight) {
+    if (!preflight || state.preflight !== preflight || !preflight.accepted) return;
+    clearPreflightPoll();
+    preflightPoll = setTimeout(() => {
+      preflightPoll = null;
+      void pollPreflightResult(preflight);
+    }, preflightPollMs);
+    if (preflightPoll && typeof preflightPoll.unref === "function") preflightPoll.unref();
+  }
+
+  async function pollPreflightResult(preflight) {
+    if (state.preflight !== preflight || !preflight.accepted) return;
+    if (preflight.result && preflight.result.pending) {
+      schedulePreflightResultPoll(preflight);
+      return;
+    }
+    if (preflight.result && preflight.result.failure) return;
+    if (preflightResultTerminal(preflight.result)) return;
+    const pageId = preflight.pageId;
+    if (state.pageId !== pageId) return;
+    await refresh(pageId, { sync: false });
+    if (state.preflight !== preflight || !preflight.accepted) return;
+    await readPreflightResult(preflight);
+    if (state.preflight === preflight && preflight.accepted && !preflightResultTerminal(preflight.result)) {
+      schedulePreflightResultPoll(preflight);
+    }
+  }
+
+  // retryPreflightProvenance retries a failed UID or baseline read for the same
+  // plan without sending the preflight or confirmation again (KOSD-C-123).
+  function retryPreflightProvenance(key) {
+    const preflight = state.preflight;
+    if (!preflight || preflight.key !== key || preflight.accepted) return undefined;
+    if (!preflight.provenance || preflight.provenance.state !== "failed") return undefined;
+    return loadPreflightProvenance(preflight);
+  }
+
+  // retryPreflightResult retries a record read at the reader's request, so a
+  // failing source is shown with its reason and is not hammered automatically.
+  function retryPreflightResult(key) {
+    const preflight = state.preflight;
+    if (!preflight || preflight.key !== key || !preflight.accepted) return undefined;
+    if (preflight.result && preflight.result.pending) return undefined;
+    preflight.result = null;
+    render();
+    const read = readPreflightResult(preflight);
+    void read.then(() => {
+      if (state.preflight === preflight && preflight.accepted && !preflightResultTerminal(preflight.result)) {
+        schedulePreflightResultPoll(preflight);
+      }
+    });
+    return read;
+  }
+
+  // preflightResultTerminal reports whether the record read already holds the
+  // one result that belongs to this confirmation (KOSD-C-123).
+  function preflightResultTerminal(result) {
+    const record = result && result.record;
+    if (!record) return false;
+    if (record.state === "failed") return true;
+    if (record.state !== "ready") return false;
+    return !(result.kind === "uninstall" && result.rowPresent);
+  }
+
+  // syncPreflightResult reads the terminal record after an accepted preflight,
+  // even while the refreshed page still lists the old row, and re-reads a
+  // non-terminal record when the page refreshes (KOSD-C-123). A failed read
+  // keeps its reason and retry.
+  async function syncPreflightResult() {
+    const preflight = state.preflight;
+    if (!preflight || !preflight.accepted) return;
+    if (preflight.result && preflight.result.pending) return;
+    if (preflight.result && preflight.result.failure) return;
+    if (preflightResultTerminal(preflight.result)) return;
+    await readPreflightResult(preflight);
+  }
+
+  // preflightRequest builds the confirmation the selected plan and the page
+  // action describe. A plan that lost the pair a confirmation binds never
+  // reaches the network.
+  function preflightRequest(preflight, action) {
+    const answer = preflight.answer || {};
+    const plan = answer.plan && typeof answer.plan === "object" ? answer.plan : {};
+    if (preflight.kind === "rollback") {
+      const target = plan.target && typeof plan.target === "object" ? plan.target : {};
+      if (!target.renderDigest || !plan.baseline) throw refusal("回滚预检缺少目标摘要或生效摘要，请重新预检");
+      const kind = answer.application && typeof answer.application.kind === "string" && answer.application.kind
+        ? answer.application.kind
+        : "Application";
+      return {
+        method: action.entry.method || "POST",
+        path: fillPath(action.entry.path, {}),
+        body: {
+          kind,
+          namespace: preflight.identity.namespace,
+          name: preflight.identity.name,
+          action: "rollback",
+          targetDigest: target.renderDigest,
+          baselineDigest: plan.baseline,
+        },
+        headers: {},
+      };
+    }
+    if (preflight.kind === "uninstall") {
+      if (typeof plan.resourceVersion !== "string" || plan.resourceVersion === "") {
+        throw refusal("卸载预检缺少对象版本，请重新预检");
+      }
+      if (preflight.identity.name === "") throw refusal("卸载预检缺少实例名称，请重新预检");
+      return {
+        method: action.entry.method || "DELETE",
+        path: uninstallPath(action.entry.path, preflight.identity),
+        body: undefined,
+        headers: { "If-Match": plan.resourceVersion },
+      };
+    }
+    throw refusal("未知的预检动作");
+  }
+
+  // uninstallPath names the instance the page action's collection route
+  // addresses. A route that already carries placeholders is filled, and the
+  // namespace travels as the query parameter the resource route reads.
+  function uninstallPath(template, { name = "", namespace = "" } = {}) {
+    const base = String(template || "");
+    let path = base;
+    if (base.includes("{name}") || base.includes("{namespace}")) {
+      path = fillPath(base, { name, namespace });
+    } else {
+      const mark = base.indexOf("?");
+      const collection = mark < 0 ? base : base.slice(0, mark);
+      const query = mark < 0 ? "" : base.slice(mark);
+      path = `${collection.replace(/\/$/, "")}/${encodeURIComponent(name)}${query}`;
+    }
+    if (!path.includes("namespace=")) {
+      path += `${path.includes("?") ? "&" : "?"}namespace=${encodeURIComponent(namespace)}`;
+    }
+    return path;
+  }
+
   // retry repeats the step that failed: the session, the surfaces or the page.
   function retry() {
     if (!state.session) return start();
@@ -1387,6 +1899,32 @@ export function createApp({
     if (navigation) {
       return navigate(navigation.getAttribute("data-nav"));
     }
+    const preflight = closest(event.target, "data-row-preflight");
+    if (preflight) {
+      const rowKey = preflight.getAttribute("data-preflight-row") || "";
+      const row = rowAt(state.page, rowKey);
+      return openPreflight({
+        kind: preflight.getAttribute("data-row-preflight") || "",
+        rowKey,
+        itemId: row ? row.item.id : "",
+        path: preflight.getAttribute("data-row-path") || "",
+        name: preflight.getAttribute("data-name") || "",
+        namespace: preflight.getAttribute("data-namespace") || "",
+        value: row ? row.value : {},
+      });
+    }
+    const confirm = closest(event.target, "data-preflight-confirm");
+    if (confirm) return confirmPreflight(confirm.getAttribute("data-preflight-confirm") || "");
+    const cancel = closest(event.target, "data-preflight-cancel");
+    if (cancel) return cancelPreflight(cancel.getAttribute("data-preflight-cancel") || "");
+    const preflightRetry = closest(event.target, "data-preflight-retry");
+    const preflightResultRetry = closest(event.target, "data-preflight-result-retry");
+    const preflightProvenanceRetry = closest(event.target, "data-preflight-provenance-retry");
+    if (preflightProvenanceRetry) {
+      return retryPreflightProvenance(preflightProvenanceRetry.getAttribute("data-preflight-provenance-retry") || "");
+    }
+    if (preflightResultRetry) return retryPreflightResult(preflightResultRetry.getAttribute("data-preflight-result-retry") || "");
+    if (preflightRetry) return retryPreflight(preflightRetry.getAttribute("data-preflight-retry") || "");
     const action = closest(event.target, "data-action-id");
     if (action) {
       return submitAction(action.getAttribute("data-action-id"), {
@@ -1554,22 +2092,28 @@ export function createApp({
   // refresh re-reads a page the shell already shows, without clearing it; a
   // page whose read is refused reports the refusal and drops the projection it
   // can no longer show.
-  async function refresh(pageId) {
+  async function refresh(pageId, { sync = true } = {}) {
     if (!state.session || state.pageId !== pageId) return;
+    const epoch = sessionEpoch;
+    let invalidated = false;
     try {
       const page = await readPage(pageId);
-      if (state.pageId !== pageId) return;
+      if (state.pageId !== pageId || sessionEpoch !== epoch) return;
       state.page = page;
       state.error = null;
     } catch (failure) {
+      if (sessionEpoch !== epoch) return;
       if (failure && failure.status === 401) {
         forgetSession();
+        invalidated = true;
       } else {
         state.error = failure;
         if (failure && failure.code === "page_not_found") state.page = null;
       }
     }
+    if (!invalidated && sessionEpoch !== epoch) return;
     render();
+    if (!invalidated && sync) await syncPreflightResult();
   }
 
   // markNotificationsStale keeps the last observation and says why it may be

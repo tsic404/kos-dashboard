@@ -8,7 +8,16 @@ import {
   roleAllows,
   sourceLabel,
 } from "../../pkg/bff/assets/shell/render.js";
-import { desktopPage, installedPage, instanceRow } from "./fixtures.js";
+import {
+  appCenterPage,
+  desktopPage,
+  installedPage,
+  instanceRow,
+  objectRef,
+  rollbackPreview,
+  uninstallChanges,
+  uninstallPreview,
+} from "./fixtures.js";
 
 // itemOf returns one item of the desktop page by identity.
 function itemOf(id) {
@@ -282,14 +291,227 @@ test("访客读实例行__保留行与原因且没有写入控件或页面动作
   assert.ok(html.includes("查看变更记录"), "访客丢了获准的记录入口");
 });
 
-test("行式项目零行__显示项目只读原因而不是空白", () => {
+test("行式项目零行__显示产品空态或自定义项目原因而不是空白", () => {
   for (const rows of [[], null]) {
     const html = renderPage(installedPage({ rows, itemReason: "该会话没有可写的行" }), { role: "Owner" });
     assert.ok(!html.includes("data-row="), "零行仍渲染了行");
-    assert.ok(html.includes("该会话没有可写的行"), "零行没有说明原因");
+    assert.ok(html.includes("暂无已安装程序"), "零行没有显示已安装程序空态");
+    assert.ok(!html.includes("该会话没有可写的行"), "通用只读原因盖过了产品空态");
   }
-  const undeclared = renderPage(installedPage({ rows: null }), { role: "Owner" });
-  assert.ok(undeclared.includes("该会话没有可写的行"), "零行且项目没有原因时留了空白");
+  const custom = renderPage(installedPage({ rows: [], itemReason: "目录尚未同步" }), { role: "Owner" });
+  assert.ok(custom.includes("目录尚未同步"), "项目自定义原因没有保留");
+  assert.ok(!custom.includes("暂无已安装程序"), "项目自定义原因被产品空态盖过");
+});
+
+// preflightOf is one row preflight the shell holds, built from the payload the
+// control plane answered (APPSTORE-C-84).
+function preflightOf(kind, answer, overrides = {}) {
+  return {
+    key: `row:installed:0:${kind}`,
+    rowKey: "row:installed:0",
+    itemId: "installed",
+    pageId: "app-center",
+    kind,
+    identity: { name: "notes", namespace: "apps" },
+    path: `/api/v1/instances/apps/notes/${kind === "rollback" ? "rollback" : "uninstall"}-preflight`,
+    value: {},
+    pending: false,
+    answer,
+    failure: null,
+    confirming: false,
+    confirmFailure: null,
+    accepted: null,
+    ...overrides,
+  };
+}
+
+test("回滚预检__呈现目标版本摘要清单配置字段与不恢复卷数据", () => {
+  const answer = rollbackPreview({
+    configChanges: [{ field: "tier", from: '"basic"', to: '"pro"' }],
+    renderChanges: [
+      {
+        object: objectRef("Deployment", "apps", "notes"),
+        operation: "update",
+        fields: ["spec.replicas"],
+      },
+    ],
+    warnings: [
+      { code: "data-kept", message: "版本回滚只恢复对象与配置，不恢复卷、文件或数据库内容" },
+      { code: "redacted", message: "预检不回读敏感配置值；相关字段只给出字段名" },
+    ],
+  });
+  const html = renderPage(installedPage(), { role: "Owner" }, "", null, preflightOf("rollback", answer));
+  assert.match(html, /data-preflight-kind="rollback"/);
+  assert.match(html, /data-preflight-plan="rollback"/);
+  assert.ok(html.includes("目标版本：0.9.0"), "预检没有指出上一成功版本");
+  assert.ok(html.includes("目标摘要：sha256:notes-zero"));
+  assert.ok(html.includes("渲染摘要：sha256:render-zero"));
+  assert.ok(html.includes("清单数：3"));
+  assert.ok(html.includes("配置字段：tier、replicas"));
+  assert.ok(html.includes("不恢复卷数据"), "预检没有说明不恢复卷数据");
+  assert.ok(html.includes("配置差异") && html.includes("tier"));
+  assert.ok(html.includes("清单差异") && html.includes("Deployment/apps/notes"));
+  assert.ok(html.includes("预检不回读敏感配置值"), "其他预检提示丢失");
+  assert.ok(html.includes('data-preflight-confirm="row:installed:0:rollback"'), "没有确认控件");
+  assert.ok(!/data-preflight-confirm="[^"]*"[^>]*disabled/.test(html), "可确认的回滚被禁用");
+  assert.ok(html.includes('data-preflight-cancel="row:installed:0:rollback"'), "没有取消控件");
+  assert.ok(html.includes(">确认回滚<"));
+});
+
+test("回滚预检不可逆拒绝__完整摘要仍禁用确认且原因与不可逆项可见", () => {
+  const answer = rollbackPreview({
+    irreversible: [
+      { kind: "volumeShrink", object: objectRef("Volume", "apps", "notes-data"), detail: "不允许缩容卷" },
+    ],
+    refusal: { code: "irreversible", reason: "回滚涉及不可逆项：缩容卷 Volume/apps/notes-data" },
+  });
+  const html = renderPage(installedPage(), { role: "Owner" }, "", null, preflightOf("rollback", answer));
+  assert.ok(html.includes("目标版本：0.9.0"), "拒绝用例缺少目标版本，无法证明摘要齐全");
+  assert.ok(html.includes("目标摘要：sha256:notes-zero"), "拒绝用例缺少目标摘要，无法证明摘要齐全");
+  assert.ok(html.includes("渲染摘要：sha256:render-zero"), "拒绝用例缺少渲染摘要，无法证明摘要齐全");
+  assert.ok(html.includes('data-preflight-refusal="irreversible"'));
+  assert.ok(html.includes("回滚涉及不可逆项：缩容卷 Volume/apps/notes-data"));
+  assert.match(html, /data-irreversible-kind="volumeShrink"/);
+  assert.ok(html.includes("缩容卷") && html.includes("Volume/apps/notes-data"));
+  assert.match(html, /data-preflight-confirm="row:installed:0:rollback"[^>]*disabled/);
+  assert.ok(html.includes('data-preflight-cancel="row:installed:0:rollback"'));
+  assert.ok(!html.includes("预检缺少确认所需的摘要或对象版本"), "拒绝被误判为缺少摘要");
+});
+
+test("回滚预检被拒__显示阻塞原因并禁用确认但保留取消", () => {
+  const answer = rollbackPreview({
+    target: {},
+    baseline: "",
+    warnings: [],
+    refusal: { code: "noPreviousVersion", reason: "该实例没有可恢复的上一成功版本" },
+  });
+  const html = renderPage(installedPage(), { role: "Owner" }, "", null, preflightOf("rollback", answer));
+  assert.ok(html.includes('data-preflight-refusal="noPreviousVersion"'));
+  assert.ok(html.includes("该实例没有可恢复的上一成功版本"));
+  assert.match(html, /data-preflight-confirm="row:installed:0:rollback"[^>]*disabled/);
+  assert.ok(html.includes('data-preflight-cancel="row:installed:0:rollback"'));
+});
+
+test("卸载预检__区分撤除接管保留未接管并注明移除快捷方式", () => {
+  const answer = uninstallPreview();
+  const html = renderPage(installedPage(), { role: "Owner" }, "", null, preflightOf("uninstall", answer));
+  assert.match(html, /data-preflight-plan="uninstall"/);
+  assert.ok(html.includes("撤除的工作负载") && html.includes("Deployment/apps/notes"));
+  assert.ok(html.includes("已接管入口") && html.includes("Endpoint/apps/notes-web"));
+  assert.ok(html.includes("保留卷") && html.includes("Volume/apps/notes-data"));
+  assert.ok(html.includes("不修改的未接管资源") && html.includes("Endpoint/apps/notes-legacy"));
+  assert.ok(html.includes("入口未被 KOS 接管，卸载不会修改它"));
+  assert.ok(html.includes("完成时移除该实例的快捷方式"));
+  assert.ok(html.includes('data-preflight-confirm="row:installed:0:uninstall"'));
+  assert.ok(!/data-preflight-confirm="[^"]*"[^>]*disabled/.test(html), "可确认的卸载被禁用");
+  assert.ok(html.includes(">确认卸载<"));
+});
+
+test("卸载预检阻塞__列出未完成项并禁用确认", () => {
+  const answer = uninstallPreview({
+    blocked: [objectRef("Endpoint", "apps", "notes-stuck")],
+    warnings: [{ code: "blocked", message: "卸载当前被 Endpoint/apps/notes-stuck 阻塞" }],
+  });
+  const html = renderPage(installedPage(), { role: "Owner" }, "", null, preflightOf("uninstall", answer));
+  assert.match(html, /data-preflight-section="blocked" data-preflight-blocked="true"/);
+  assert.ok(html.includes("未完成项"));
+  assert.ok(html.includes("Endpoint/apps/notes-stuck"));
+  assert.match(html, /data-preflight-confirm="row:installed:0:uninstall"[^>]*disabled/);
+  assert.ok(html.includes("存在未完成项，解除阻塞前不可确认"));
+  assert.ok(!html.includes("卸载完成"), "阻塞被显示为完成");
+});
+
+test("预检读取中与失败__保留位置并给出重试与取消", () => {
+  const pending = preflightOf("rollback", null, { pending: true });
+  const loading = renderPage(installedPage(), { role: "Owner" }, "", null, pending);
+  assert.match(loading, /data-preflight-state="loading"/);
+  assert.ok(loading.includes("正在读取回滚预检…"));
+  assert.ok(!loading.includes("data-preflight-confirm="), "读取中出现了确认控件");
+  assert.ok(loading.includes('data-preflight-cancel="row:installed:0:rollback"'));
+
+  const failed = preflightOf("rollback", null, {
+    failure: { code: "unavailable", message: "预检来源不可用", stage: "read", status: 503 },
+  });
+  const failedHtml = renderPage(installedPage(), { role: "Owner" }, "", null, failed);
+  assert.match(failedHtml, /data-preflight-failure="true" data-code="unavailable"/);
+  assert.ok(failedHtml.includes("预检来源不可用"));
+  assert.ok(failedHtml.includes('data-preflight-retry="row:installed:0:rollback"'));
+  assert.ok(!failedHtml.includes("data-preflight-confirm="), "失败后仍提供确认");
+});
+
+test("预检受理后实例离开列表__独立区域保留受理与成功与否未定", () => {
+  const answer = rollbackPreview();
+  const accepted = preflightOf("rollback", answer, {
+    accepted: { idempotent: false, ref: objectRef("Application", "apps", "notes") },
+    value: { previousVersion: "0.9.0", previousDigest: "sha256:notes-zero" },
+  });
+  const page = appCenterPage({ installedRows: [] });
+  const html = renderPage(page, { role: "Owner" }, "", null, accepted);
+  assert.ok(html.includes('class="preflight-standalone"'), "离开列表后预检结果消失");
+  assert.match(html, /data-preflight-accepted="true"/);
+  assert.ok(html.includes("已受理"));
+  assert.ok(html.includes("受理不等于成功"));
+  assert.ok(html.includes("暂无已安装程序"));
+});
+
+test("应用中心空态__已安装与可升级显示暂无已安装程序且无空操作控件", () => {
+  const page = appCenterPage({ installedRows: [], upgradesRows: [] });
+  const html = renderPage(page, { role: "Owner" });
+  assert.equal((html.match(/暂无已安装程序/g) || []).length, 2, "两处程序列表没有显示已安装程序空态");
+  assert.ok(!html.includes("暂无可见目录条目"), "发现页空态串入了程序管理");
+  assert.ok(!html.includes("data-row-path="), "空列表仍渲染了行操作控件");
+});
+
+test("发现页零条目__显示暂无可见目录条目且无安装控件", () => {
+  const page = appCenterPage({ entries: [], upgradesRows: [instanceRow()] });
+  const html = renderPage(page, { role: "Guest" });
+  assert.ok(html.includes("暂无可见目录条目"), "发现页没有显示目录空态");
+  assert.ok(!html.includes("暂无已安装程序"), "程序管理空态串入了发现页");
+  assert.ok(!html.includes('data-action-id="install"'), "空目录显示了安装控件");
+});
+
+test("行结果__手动回滚成功与失败分开呈现且不当作自动回滚", () => {
+  const ready = instanceRow();
+  ready.value.rollback = {
+    target: "sha256:notes-zero",
+    baseline: "sha256:notes-one",
+    acceptedAt: "2026-12-16T19:22:00Z",
+    completedAt: "2026-12-16T19:23:00Z",
+  };
+  const readyHtml = renderPage(installedPage({ rows: [ready] }), { role: "Owner" });
+  assert.match(readyHtml, /data-outcome="rollback" data-outcome-state="ready"/);
+  assert.ok(readyHtml.includes("手动回滚成功"));
+  assert.ok(!readyHtml.includes("自动回滚"));
+  assert.ok(readyHtml.includes("完成于"), "完成信息没有呈现");
+
+  const failed = instanceRow();
+  failed.value.rollback = { failed: "恢复失败：目标版本不可用" };
+  const failedHtml = renderPage(installedPage({ rows: [failed] }), { role: "Owner" });
+  assert.match(failedHtml, /data-outcome="rollback" data-outcome-state="failed"/);
+  assert.ok(failedHtml.includes("手动回滚失败"));
+  assert.ok(failedHtml.includes("恢复失败：目标版本不可用"));
+});
+
+test("行结果__卸载阻塞列出未完成项且不报告完成", () => {
+  const blocked = instanceRow();
+  blocked.value.phase = "Uninstalling";
+  blocked.value.uninstall = {
+    blocked: [objectRef("Endpoint", "apps", "notes-web")],
+    blockedSince: "2026-12-16T19:24:00Z",
+    stalled: true,
+  };
+  const html = renderPage(installedPage({ rows: [blocked] }), { role: "Owner" });
+  assert.match(html, /data-outcome="uninstall" data-outcome-state="blocked"/);
+  assert.ok(html.includes("卸载阻塞，尚未完成"));
+  assert.ok(html.includes("未完成项：Endpoint/apps/notes-web"));
+  assert.ok(html.includes("已超过等待窗口"));
+  assert.ok(!html.includes("卸载完成"));
+
+  const accepted = instanceRow();
+  accepted.value.uninstall = { blocked: [] };
+  const acceptedHtml = renderPage(installedPage({ rows: [accepted] }), { role: "Owner" });
+  assert.match(acceptedHtml, /data-outcome="uninstall" data-outcome-state="accepted"/);
+  assert.ok(acceptedHtml.includes("卸载已受理，等待完成"));
 });
 
 test("行式项目缺少行入口__不从页面动作的路由生成行写入控件", () => {
@@ -396,4 +618,175 @@ test("行索引复用时旧记录不显示__新实例行不呈现过期记录", 
   assert.ok(!html.includes("autoRollback"), "过期记录显示在了新实例行");
   assert.ok(!html.includes('data-changes-state="read"'), "过期记录仍渲染了记录区");
   assert.ok(html.includes("查看变更记录"), "新实例行丢了记录入口");
+});
+
+test("预检后行失去写权__撤下确认与重试并保留只读原因和记录入口", () => {
+  const page = installedPage({
+    rows: [instanceRow({ writable: false, reason: "当前会话无权修改该目标", links: false })],
+  });
+  const answered = renderPage(
+    page,
+    { role: "Member" },
+    "",
+    null,
+    preflightOf("rollback", rollbackPreview()),
+  );
+  assert.ok(answered.includes('data-writable="false"'));
+  assert.ok(answered.includes("当前会话无权修改该目标"), "行只读原因丢失");
+  assert.ok(answered.includes('data-preflight-readonly="true"'), "预检未说明只读原因");
+  assert.ok(!answered.includes("data-preflight-confirm="), "行失去写权后仍提供确认");
+  assert.ok(!answered.includes("data-preflight-retry="), "行失去写权后仍提供预检重试");
+  assert.ok(answered.includes('data-changes="changes:installed:0"'), "只读行的独立记录入口丢失");
+
+  const failed = renderPage(
+    page,
+    { role: "Member" },
+    "",
+    null,
+    preflightOf("rollback", null, { failure: { code: "unavailable", message: "预检来源不可用", stage: "read" } }),
+  );
+  assert.ok(failed.includes('data-preflight-readonly="true"'));
+  assert.ok(!failed.includes("data-preflight-retry="), "行失去写权后仍提供读取失败重试");
+  assert.ok(!failed.includes("data-preflight-confirm="), "读取失败后出现确认");
+  assert.ok(failed.includes('data-changes="changes:installed:0"'), "读取失败后记录入口丢失");
+});
+
+test("预检结果__行移除后呈现终态记录且读取失败保留原因", () => {
+  const accepted = { idempotent: false, ref: objectRef("Application", "apps", "notes") };
+  const readyAnswer = uninstallChanges();
+  const readyRecord = readyAnswer.items[0];
+  const runningAnswer = uninstallChanges({ state: "accepted" });
+  const runningRecord = runningAnswer.items[0];
+  const page = appCenterPage({ installedRows: [] });
+  const ready = renderPage(
+    page,
+    { role: "Owner" },
+    "",
+    null,
+    preflightOf("uninstall", uninstallPreview(), {
+      accepted,
+      value: { namespace: "apps", name: "notes" },
+      result: { pending: false, answer: readyAnswer, record: readyRecord, failure: null },
+    }),
+  );
+  assert.ok(ready.includes('class="preflight-standalone"'));
+  assert.match(ready, /data-preflight-result="ready"/);
+  assert.ok(ready.includes('data-preflight-result-record="uninstall/ready"'));
+  assert.ok(ready.includes("卸载完成"));
+  assert.ok(ready.includes("记录：卸载 · 就绪"));
+  assert.ok(!ready.includes("尚未读到卸载记录"));
+
+  const running = renderPage(
+    page,
+    { role: "Owner" },
+    "",
+    null,
+    preflightOf("uninstall", uninstallPreview(), {
+      accepted,
+      result: { pending: false, answer: runningAnswer, record: runningRecord, failure: null },
+    }),
+  );
+  assert.match(running, /data-preflight-result="accepted"/);
+  assert.ok(running.includes("卸载已受理，执行中"));
+  assert.ok(!running.includes("卸载完成"), "执行中显示为完成");
+  assert.ok(running.includes('data-preflight-result-retry="row:installed:0:uninstall"'), "执行中没有重新读取入口");
+
+  const failedRead = renderPage(
+    page,
+    { role: "Owner" },
+    "",
+    null,
+    preflightOf("uninstall", uninstallPreview(), {
+      accepted,
+      result: {
+        pending: false,
+        answer: null,
+        record: null,
+        failure: { code: "unavailable", message: "卸载记录来源不可用", stage: "read" },
+      },
+    }),
+  );
+  assert.match(failedRead, /data-preflight-result="read-failed" data-preflight-result-failure="true" data-code="unavailable"/);
+  assert.ok(failedRead.includes("卸载记录来源不可用"));
+  assert.ok(!failedRead.includes("卸载完成"), "记录读取失败显示为完成");
+  assert.ok(failedRead.includes('data-preflight-result-retry="row:installed:0:uninstall"'));
+
+  const missingRecord = renderPage(
+    page,
+    { role: "Owner" },
+    "",
+    null,
+    preflightOf("uninstall", uninstallPreview(), {
+      accepted,
+      result: { pending: false, answer: { observedAt: "2026-12-16T19:26:00Z", items: [] }, record: null, failure: null },
+    }),
+  );
+  assert.match(missingRecord, /data-preflight-result="pending"/);
+  assert.ok(missingRecord.includes("尚未读到卸载记录，不能确认完成"));
+  assert.ok(!missingRecord.includes("卸载完成"));
+});
+
+test("预检结果__呈现所属记录而非同类型旧记录", () => {
+  const old = uninstallChanges({ id: "change-old", instanceUID: "uid-old" }).items[0];
+  const accepted = uninstallChanges({ id: "change-new", instanceUID: "uid-new", state: "accepted" }).items[0];
+  const page = appCenterPage({ installedRows: [] });
+  const html = renderPage(
+    page,
+    { role: "Owner" },
+    "",
+    null,
+    preflightOf("uninstall", uninstallPreview(), {
+      accepted: { idempotent: false, ref: objectRef("Application", "apps", "notes") },
+      result: { pending: false, answer: { observedAt: "2026-12-16T19:26:00Z", items: [old, accepted] }, record: accepted, failure: null },
+    }),
+  );
+  assert.match(html, /data-preflight-result="accepted"/);
+  assert.ok(html.includes('data-preflight-result-record="uninstall/accepted"'));
+  assert.ok(!html.includes("卸载完成"), "旧记录被显示为本次完成");
+
+  const unattributed = renderPage(
+    page,
+    { role: "Owner" },
+    "",
+    null,
+    preflightOf("uninstall", uninstallPreview(), {
+      accepted: { idempotent: false, ref: objectRef("Application", "apps", "notes") },
+      result: { pending: false, answer: { observedAt: "2026-12-16T19:26:00Z", items: [old] }, record: null, failure: null },
+    }),
+  );
+  assert.match(unattributed, /data-preflight-result="pending"/);
+  assert.ok(unattributed.includes("尚未读到卸载记录，不能确认完成"));
+  assert.ok(!unattributed.includes("卸载完成"), "只有旧记录时显示为完成");
+});
+
+test("双 item 同实例__预检只挂在发起 item 且该行移除后独立读回终态", () => {
+  const readyAnswer = uninstallChanges();
+  const readyRecord = readyAnswer.items[0];
+  const active = preflightOf("uninstall", uninstallPreview(), {
+    accepted: { idempotent: false, ref: objectRef("Application", "apps", "notes") },
+    result: { pending: false, answer: readyAnswer, record: readyRecord, failure: null },
+  });
+  const page = appCenterPage({
+    installedRows: [instanceRow()],
+    upgradesRows: [instanceRow()],
+  });
+  const html = renderPage(page, { role: "Owner" }, "", null, active);
+  assert.equal((html.match(/data-preflight-kind="/g) || []).length, 1, "同一实例在另一个 item 也渲染了预检面板");
+  const installedRow = html.indexOf('data-row="row:installed:0"');
+  const upgradesRow = html.indexOf('data-row="row:upgrades:0"');
+  const panel = html.indexOf('data-preflight-kind="uninstall"');
+  assert.ok(
+    installedRow >= 0 && upgradesRow > installedRow && panel > installedRow && panel < upgradesRow,
+    "预检面板没有只挂在发起 item 的实例行",
+  );
+
+  const removed = appCenterPage({
+    installedRows: [],
+    upgradesRows: [instanceRow()],
+  });
+  const standalone = renderPage(removed, { role: "Owner" }, "", null, active);
+  assert.ok(standalone.includes('data-row="row:upgrades:0"'), "另一 item 的同实例行被误删");
+  assert.ok(standalone.includes('class="preflight-standalone"'), "发起 item 的实例行移除后结果没有独立保留");
+  assert.match(standalone, /data-preflight-result="ready"/);
+  assert.ok(standalone.includes("卸载完成"));
 });
