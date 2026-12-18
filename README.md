@@ -16,7 +16,7 @@ KOS 桌面项目：浏览器桌面与 BFF。它提供桌面、窗口、dock、la
 
 - 本机有 `go.mod` 声明的 Go 工具链和 `make`。
 - 一个运行中的 kosd 控制面，已知其 API 基地址，并有一个可登录账号。
-- 控制面已装载本扩展包，且扩展运行时为 `desktop-entry` 控制器提供了后端；没有该后端时桌面投影返回 `capability_missing`，页面显示该原因，不能当作桌面可用。
+- 控制面已装载本扩展包，且包声明了 digest 固定的控制器镜像、安装已按声明启动 `desktop-entry` 控制器后端（[部署与发行](docs/ops/deploy.md#控制器后端)）；缺少运行声明或后端未就绪时组件停在 `Degraded`（如 `ControllerRuntimeMissing`），桌面投影返回 `capability_missing`，页面显示该原因，不能当作桌面可用。
 - 一个已校验应用包的解包目录。空目录也能启动，但打开窗口需要真实资产，否则资产地址无法分发。
 
 1. 构建并启动 BFF：
@@ -51,13 +51,13 @@ KOS 桌面项目：浏览器桌面与 BFF。它提供桌面、窗口、dock、la
 | 观察 | 证明什么 | 不证明什么 |
 |---|---|---|
 | `GET /healthz` 返回 `ok` | BFF 进程自身健康 | 控制面已装载桌面扩展、组件就绪或桌面可用 |
-| `SystemComponent` 的 `status.phase` 为 `Ready` | 扩展运行时接管了该组件的 `desktop-entry` 控制器，组件可用 | 浏览器能打开桌面 |
+| `SystemComponent` 的 `status.phase` 为 `Ready` | 安装已按包声明启动 `desktop-entry` 控制器后端且 `ControllerReady=True`，组件可用 | 浏览器能打开桌面 |
 | `GET /api/v1/desktop` 返回投影 | 装载后的 registry 给出了桌面页，投影读路径有结果 | 组件就绪、控制器在工作或浏览器渲染外观 |
 | 浏览器登录后看到桌面页 | 真实桌面终点（README-AC-2） | —— |
 
 组件状态用 `kubectl -n kos-system get systemcomponent kos-dashboard -o jsonpath='{.status.phase}'` 读取。只有 `Ready` 才进入桌面成功分支：`Degraded` 与 `Unavailable` 都不算就绪（例如包摘要不符时是 `Unavailable`），非 `Ready` 时读该对象的条件（例如缺控制器后端时的 `ControllerRuntimeMissing`）定位原因，不要用「非 `Degraded`」代替 `Ready`。
 
-本次自测取到 `GET /healthz` 为 `ok`、`GET /` 返回桌面壳标题；完整部署中 `SystemComponent` 停在 `Degraded`（条件 `ControllerRuntimeMissing`），`GET /api/v1/desktop` 返回 `capability_missing`，所以**登录后看到真实桌面投影这一成功分支在本次未验证**。要复现成功分支，需先满足：控制面已装载本扩展包、扩展运行时为 `desktop-entry` 控制器提供了后端、组件 `status.phase=Ready`、以及一个可登录账号。组件未 `Ready` 时，先解决控制器后端，不要把 `capability_missing` 或页壳当作桌面可用。
+本次自测取到 `GET /healthz` 为 `ok`、`GET /` 返回桌面壳标题；历史完整部署中 `SystemComponent` 曾停在 `Degraded`（条件 `ControllerRuntimeMissing`），`GET /api/v1/desktop` 返回 `capability_missing`，所以**登录后看到真实桌面投影这一成功分支在本次未验证**。本次交付按 KOSD-C-106 为包声明 digest 固定的 `runtime.image`（打包参数注入）并提供独立控制器后端；正式安装下组件 `Ready`、`ControllerRuntimeMissing` 消失由后续独立验证确认。要复现成功分支，需先满足：控制面已装载带运行声明的本扩展包、安装已启动 `desktop-entry` 控制器后端、组件 `status.phase=Ready`、以及一个可登录账号。组件未 `Ready` 时，不要把 `capability_missing` 或页壳当作桌面可用。
 
 ### 启动输入
 
