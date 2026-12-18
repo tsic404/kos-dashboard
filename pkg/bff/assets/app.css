@@ -195,12 +195,16 @@ button:hover {
   font-size: 0.875rem;
 }
 
+/* A zero lower bound on the track lets a narrow viewport shrink the column
+   instead of letting one long value widen the page (DASH-C-80). */
 .items {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
 }
 
 .item {
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: 0.6rem;
   background: var(--surface);
@@ -330,12 +334,15 @@ tbody tr:last-child td {
   padding: 0;
   list-style: none;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
 }
 
 .row {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
+  min-width: 0;
   padding: 0.6rem 0.7rem;
   border: 1px solid var(--border);
   border-radius: 0.5rem;
@@ -354,9 +361,11 @@ tbody tr:last-child td {
 }
 
 .changes {
+  min-width: 0;
   margin-top: 0.4rem;
   padding-top: 0.5rem;
   border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 
 .changes-header {
@@ -373,9 +382,11 @@ tbody tr:last-child td {
 
 .preflight,
 .outcome {
+  min-width: 0;
   margin-top: 0.4rem;
   padding-top: 0.5rem;
   border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 
 .preflight-header h3,
@@ -387,6 +398,7 @@ tbody tr:last-child td {
 .preflight-plan,
 .preflight-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.25rem;
   font-size: 0.875rem;
 }
@@ -473,19 +485,27 @@ li[data-read="false"] .read-state {
   font-weight: 600;
 }
 
+/* Condition JSON and digests have no natural break point; wrap the complete
+   value inside the column instead of widening the row or truncating it. Cap
+   the key track so a long field name cannot squeeze the value column to zero
+   (DASH-C-80). */
 .record {
   display: grid;
-  grid-template-columns: max-content 1fr;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
   gap: 0.25rem 1rem;
+  min-width: 0;
   margin: 0;
   font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 .record dt {
+  min-width: 0;
   color: var(--muted);
 }
 
 .record dd {
+  min-width: 0;
   margin: 0;
 }
 
