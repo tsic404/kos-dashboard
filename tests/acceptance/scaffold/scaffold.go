@@ -28,7 +28,7 @@ import (
 
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/panel"
-	"github.com/tsic404/kosd/tests/acceptance/harness"
+	"github.com/tsic404/kosd/tests/integration/harness"
 
 	"github.com/tsic404/kos-dashboard/pkg/dock"
 )

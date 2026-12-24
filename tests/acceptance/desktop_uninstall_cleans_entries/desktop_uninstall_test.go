@@ -1,4 +1,4 @@
-// Package dashtc138 verifies the desktop entry lifecycle controller (DASH-AC-66,
+// Package desktopuninstall verifies the desktop entry lifecycle controller (DASH-AC-66,
 // DASH-TC-138): uninstalling an application removes its entries and leaves the
 // other applications' entries and data alone; an installed application that is
 // not ready keeps its entry and the reason it cannot open; the entries are the
@@ -6,7 +6,7 @@
 // kos-dashboard serves the class (C-19); and a component that becomes active
 // again sweeps the entries of applications uninstalled while it was away before
 // the class serves them (C-28, C-30).
-package dashtc138
+package desktopuninstall
 
 import (
 	"context"
@@ -30,9 +30,10 @@ import (
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/reconcile"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/state"
 	"github.com/tsic404/kosd/pkg/write"
-	"github.com/tsic404/kosd/tests/acceptance/harness"
+	"github.com/tsic404/kosd/tests/integration/harness"
 )
 
 const (
@@ -53,6 +54,8 @@ const (
 	entryPhotos  = "photos-entry"
 	entryNotes   = "notes-entry"
 	entryDraft   = "draft-entry"
+	// entryOwner is the session account that pins the entries in this case.
+	entryOwner = "alice"
 	// volumeName is the volume the second application keeps its data on
 	// (KOSD-F-5).
 	volumeName = "photos-data"
@@ -80,24 +83,35 @@ spec:
           image: example.test/app:1
 `
 
-// TestTC138UninstallingAnApplicationRemovesItsEntries walks the design scenario:
+// TestDesktopUninstallCleansEntries walks the design scenario:
 // two applications keep their entries while the first one is uninstalled, a
 // third one is uninstalled while kos-dashboard does not serve the entry class,
 // and the component's next activation sweeps the leftover entry before the
 // class is served again.
-func TestTC138UninstallingAnApplicationRemovesItsEntries(t *testing.T) {
+func TestDesktopUninstallCleansEntries(t *testing.T) {
 	cluster := harness.Start(t)
 	ctx := context.Background()
-	cluster.InstallCRD(t, dock.APIGroup, dock.EntryVersion, dock.EntryKind, dock.EntryResource, true)
+	cluster.InstallCRDWithStatus(t, dock.APIGroup, dock.EntryVersion, dock.EntryKind, dock.EntryResource, true)
 	cluster.InstallDefinition(t, harness.DefinitionWithTemplate(t, definitionName, workloadTemplate, nil))
 	cluster.InstallDefinition(t, harness.Definition(t, gatedDefinition, []v1beta1.CapabilityRequirement{{
 		Name: "desktop.test/missing", Version: ">=v1",
 	}}))
+	referenceGate := cluster.StartReferenceGate(t)
+	artifacts := extension.MemoryArtifacts{}
+	installation := cluster.InstallPackage(t, "dock", dock.Declaration(), artifacts)
+	referenceGate.Use(installation.Registry())
+	result, found := installation.Component("dock")
+	if !found || result.Phase != extension.PhaseReady || len(result.Problems) > 0 {
+		t.Fatalf("kos-dashboard component = %+v (found %v), want Ready with no contribution problem", result, found)
+	}
+
 	for _, name := range []string{media, photos, notes} {
 		cluster.CreateApplication(t, name, definitionName, harness.Namespace)
 	}
 	cluster.CreateApplication(t, draft, gatedDefinition, harness.Namespace)
-	applications := cluster.ApplicationController(t, app.Options{})
+	applications := cluster.ApplicationController(t, app.Options{
+		References: extension.ReferenceGate{Dynamic: cluster.Dynamic, Registry: installation.Registry()},
+	})
 	for _, name := range []string{media, photos, notes} {
 		if phase := cluster.SettleApplication(t, applications, name, 6); phase != app.PhaseReady {
 			t.Fatalf("application %s phase = %q, want %q", name, phase, app.PhaseReady)
@@ -113,12 +127,6 @@ func TestTC138UninstallingAnApplicationRemovesItsEntries(t *testing.T) {
 		"mobility": string(v1beta1.VolumeMobilityClusterMovable), "capacity": "1Gi",
 	}))
 
-	artifacts := extension.MemoryArtifacts{}
-	installation := cluster.InstallPackage(t, "dock", dock.Declaration(), artifacts)
-	result, found := installation.Component("dock")
-	if !found || result.Phase != extension.PhaseReady || len(result.Problems) > 0 {
-		t.Fatalf("kos-dashboard component = %+v (found %v), want Ready with no contribution problem", result, found)
-	}
 	// The declaration carries the controller and the reference path (C-19, C-20).
 	declaration := dock.Declaration()
 	if len(declaration.Contributions.Controllers) != 1 ||
@@ -129,6 +137,7 @@ func TestTC138UninstallingAnApplicationRemovesItsEntries(t *testing.T) {
 		len(classes[0].References) != 1 ||
 		classes[0].References[0] != (extension.Reference{
 			Path: dock.ApplicationRefPath, Group: api.Group, Kind: dock.ApplicationKind,
+			MatchTargetUID: true,
 		}) {
 		t.Fatalf("served entry class = %+v, want the application reference path", classes)
 	}
@@ -145,27 +154,33 @@ func TestTC138UninstallingAnApplicationRemovesItsEntries(t *testing.T) {
 
 	control := cluster.StartControlPlane(t, func(config *controlplane.Config) {
 		config.Extensions = installation.Registry()
+		config.References = referenceGate.Service
 	})
+	targets := map[string]dock.ApplicationReference{}
+	for _, name := range []string{media, photos, notes, draft} {
+		targets[name] = applicationTarget(t, cluster, name)
+	}
 	for _, created := range []struct{ name, application string }{
 		{entryDesktop, media}, {entryDock, media}, {entryPhotos, photos}, {entryNotes, notes}, {entryDraft, draft},
 	} {
-		createEntry(t, control, created.name, created.application)
+		createEntry(t, control, created.name, created.application, targets[created.application])
 	}
 	// The lifecycle of the stored entries, one round each.
 	for _, name := range entryNames(t, cluster) {
 		entryRound(t, entryController, name)
 	}
+	referenceGate.ExpectTerminal(t, reference.Outcome{Committed: true})
 
 	// Each entry registered its application as the declarative reference the
 	// kernel reads, and the entry is kept with the application's state (C-19).
 	for _, created := range []struct{ name, application string }{
 		{entryDesktop, media}, {entryDock, media}, {entryPhotos, photos}, {entryNotes, notes}, {entryDraft, draft},
 	} {
-		if reference := entryReference(t, cluster, created.name); reference != applicationReference(created.application) {
-			t.Fatalf("entry %s reference = %s, want %s", created.name, reference, applicationReference(created.application))
+		if reference := entryReference(t, cluster, created.name); reference != targets[created.application] {
+			t.Fatalf("entry %s reference = %+v, want %+v", created.name, reference, targets[created.application])
 		}
-		// The user's fields keep their writer: the controller adds the reference
-		// and the status only.
+		// The user's fields keep their writer: the fixed write path recorded the
+		// reference, and the controller added the status only.
 		if spec := entrySpec(t, cluster, created.name); value(spec, "application") != created.application ||
 			value(spec, "displayName") != created.name {
 			t.Fatalf("entry %s spec = %v, want the user-written fields untouched", created.name, spec)
@@ -249,6 +264,10 @@ func TestTC138UninstallingAnApplicationRemovesItsEntries(t *testing.T) {
 	// controller runs.
 	cluster.SetComponentDisabled(t, "dock", true)
 	disabled := cluster.ExtensionState(t, artifacts)
+	referenceGate.Use(disabled.Registry())
+	applications = cluster.ApplicationController(t, app.Options{
+		References: extension.ReferenceGate{Dynamic: cluster.Dynamic, Registry: disabled.Registry()},
+	})
 	if result, found := disabled.Component("dock"); !found || result.Phase != extension.PhaseDisabled {
 		t.Fatalf("disabled kos-dashboard component = %+v (found %v), want %q", result, found, extension.PhaseDisabled)
 	}
@@ -265,6 +284,7 @@ func TestTC138UninstallingAnApplicationRemovesItsEntries(t *testing.T) {
 	// already-uninstalled applications before the class serves them (C-28).
 	cluster.SetComponentDisabled(t, "dock", false)
 	restored := cluster.ExtensionState(t, artifacts)
+	referenceGate.Use(restored.Registry())
 	if result, found := restored.Component("dock"); !found || result.Phase != extension.PhaseReady {
 		t.Fatalf("restored kos-dashboard component = %+v (found %v), want %q", result, found, extension.PhaseReady)
 	}
@@ -304,27 +324,38 @@ func entryWriter(t *testing.T, cluster *harness.Cluster) *write.Writer {
 }
 
 // entryManifest is the body the desktop page's add action submits (DASH-C-22).
-func entryManifest(name, application string) map[string]any {
+// The fixed user write path records the complete reference in this same write
+// (DASH-C-30); the controller never fills it in.
+func entryManifest(name, application string, target dock.ApplicationReference) map[string]any {
 	return map[string]any{
 		"apiVersion": dock.APIGroup + "/" + dock.EntryVersion,
 		"kind":       dock.EntryKind,
 		"metadata":   map[string]any{"name": name, "namespace": harness.Namespace},
 		"spec": map[string]any{
 			"application": application,
+			"owner":       entryOwner,
 			"displayName": name,
 			"icon":        application,
 			"visibility":  dock.VisibilityEveryone,
 			"order":       10,
 			"source":      "manual",
+			"applicationRef": map[string]any{
+				"group":           target.Group,
+				"kind":            target.Kind,
+				"namespace":       target.Namespace,
+				"name":            target.Name,
+				"uid":             target.UID,
+				"resourceVersion": target.ResourceVersion,
+			},
 		},
 	}
 }
 
 // createEntry creates one entry through the page's declared add action.
-func createEntry(t *testing.T, control *harness.ControlPlane, name, application string) {
+func createEntry(t *testing.T, control *harness.ControlPlane, name, application string, target dock.ApplicationReference) {
 	t.Helper()
 	method, path := harness.PageAction(t, dock.DesktopPage(), dock.ActionAddEntry, "", harness.Namespace)
-	if status, body := control.Call(t, method, path, entryManifest(name, application), nil); status != http.StatusAccepted {
+	if status, body := control.Call(t, method, path, entryManifest(name, application, target), nil); status != http.StatusAccepted {
 		t.Fatalf("create entry %s = %d %v, want %d", name, status, body, http.StatusAccepted)
 	}
 }
@@ -383,22 +414,34 @@ func entrySpec(t *testing.T, cluster *harness.Cluster, name string) map[string]a
 	return spec
 }
 
-// entryReference renders the declarative reference the entry registered.
-func entryReference(t *testing.T, cluster *harness.Cluster, name string) string {
+// entryReference reads the declarative reference the fixed user write path
+// recorded.
+func entryReference(t *testing.T, cluster *harness.Cluster, name string) dock.ApplicationReference {
 	t.Helper()
-	reference, found, err := unstructured.NestedMap(entryObject(t, cluster, name).Object, "spec", "applicationRef")
-	if err != nil || !found {
-		t.Fatalf("entry %s carries no application reference: found %v err %v", name, found, err)
+	reference, ok := dock.ApplicationReferenceOf(entryObject(t, cluster, name))
+	if !ok {
+		t.Fatalf("entry %s carries no complete application reference", name)
 	}
-	apiVersion, _ := reference["apiVersion"].(string)
-	kind, _ := reference["kind"].(string)
-	refName, _ := reference["name"].(string)
-	return apiVersion + "/" + kind + "/" + refName
+	return reference
 }
 
-// applicationReference is the reference one application entry declares.
-func applicationReference(application string) string {
-	return api.Group + "/" + v1beta1.Version + "/" + dock.ApplicationKind + "/" + application
+// applicationTarget reads the authoritative identity and version one
+// application had when the entries were pinned.
+func applicationTarget(t *testing.T, cluster *harness.Cluster, application string) dock.ApplicationReference {
+	t.Helper()
+	stored, err := cluster.Direct(t, api.Group, v1beta1.Version, dock.ApplicationKind, harness.Namespace).
+		Get(context.Background(), application, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read application %s: %v", application, err)
+	}
+	return dock.ApplicationReference{
+		Group:           api.Group,
+		Kind:            dock.ApplicationKind,
+		Namespace:       harness.Namespace,
+		Name:            application,
+		UID:             string(stored.GetUID()),
+		ResourceVersion: stored.GetResourceVersion(),
+	}
 }
 
 // value reads one spec field as text.
@@ -452,10 +495,18 @@ func entryNames(t *testing.T, cluster *harness.Cluster) []string {
 // through the kernel's own reference gate (C-19).
 func referrersOf(t *testing.T, cluster *harness.Cluster, registry *extension.Registry, application string) []v1beta1.ObjectRef {
 	t.Helper()
-	referrers, err := extension.Referrers(context.Background(), cluster.Dynamic, registry, write.Ref{
+	target := write.Ref{
 		Group: api.Group, Version: v1beta1.Version, Kind: dock.ApplicationKind,
 		Namespace: harness.Namespace, Name: application,
-	})
+	}
+	stored, err := cluster.Direct(t, api.Group, v1beta1.Version, dock.ApplicationKind, harness.Namespace).
+		Get(context.Background(), application, metav1.GetOptions{})
+	if err == nil {
+		target.UID = string(stored.GetUID())
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatalf("read application %s for its reference identity: %v", application, err)
+	}
+	referrers, err := extension.Referrers(context.Background(), cluster.Dynamic, registry, target)
 	if err != nil {
 		t.Fatalf("resolve the referrers of application %s: %v", application, err)
 	}

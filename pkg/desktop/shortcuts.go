@@ -45,6 +45,21 @@ type Instance struct {
 // Ref renders the stable instance reference: namespace and application name.
 func (i Instance) Ref() string { return i.Namespace + "/" + i.Application }
 
+// ApplicationTarget is the authoritative identity and stored version of one
+// visible Application, read when a shortcut is pinned (DASH-C-30, KOSD-C-104).
+// The reference a create writes is built from these fields, never from the
+// browser body or the display name.
+type ApplicationTarget struct {
+	// Namespace is the application's namespace.
+	Namespace string
+	// Name is the application's name.
+	Name string
+	// UID is the application's identity at pin time.
+	UID string
+	// ResourceVersion is the application's stored version at pin time.
+	ResourceVersion string
+}
+
 // Shortcut is one desktop entry the caller owns (DASH-C-84): its identity, the
 // instance it pins and the label the desktop shows for it.
 type Shortcut struct {
@@ -71,7 +86,11 @@ type ShortcutRead struct {
 // instanceRead is one visibility judgement and the projection it was read from.
 type instanceRead struct {
 	visible bool
-	source  []projection
+	// uid is the visible Application's identity. An entry belongs to the
+	// instance only when its complete reference names this UID, so a same-name
+	// replacement never inherits the old instance's entries (DASH-C-30).
+	uid    string
+	source []projection
 }
 
 // Own reads the caller's own entries for one instance (DASH-C-84). An instance
@@ -91,14 +110,29 @@ func (c *Client) Own(ctx context.Context, instance Instance) (ShortcutRead, erro
 	if !instanceRead.visible {
 		return ShortcutRead{ObservedAt: c.now().UTC(), Items: []Shortcut{}}, nil
 	}
+	if instanceRead.uid == "" {
+		// Without the application's identity no entry can be proven to belong
+		// to this instance; an empty collection would claim it has none.
+		return ShortcutRead{}, &Failure{Status: http.StatusBadGateway}
+	}
 	entries, failure := c.listIn(ctx, dock.EntryKind, dock.APIGroup+"/"+dock.EntryVersion, instance.Namespace)
 	if failure != nil {
 		return ShortcutRead{}, failure
 	}
 	items := make([]Shortcut, 0, len(entries))
 	for _, item := range entries {
-		spec, err := dock.SpecOf(objectOf(item.Object))
-		if err != nil || spec.Owner != c.account || spec.Application != instance.Application {
+		object := objectOf(item.Object)
+		spec, err := dock.SpecOf(object)
+		if err != nil || spec.Owner != c.account {
+			continue
+		}
+		// The normal projection shows only entries whose complete reference
+		// binds this exact application instance. Legacy and old-UID entries
+		// stay out: they are never a new instance's shortcut (DASH-C-30,
+		// ADR-059).
+		reference, ok := dock.ApplicationReferenceOf(object)
+		if !ok || reference.Namespace != instance.Namespace ||
+			reference.Name != instance.Application || reference.UID != instanceRead.uid {
 			continue
 		}
 		items = append(items, Shortcut{ID: item.Ref.Name, InstanceRef: instance.Ref(), DisplayName: spec.DisplayName})
@@ -131,6 +165,49 @@ func (c *Client) Visible(ctx context.Context, instance Instance) (bool, error) {
 	return read.visible, nil
 }
 
+// ApplicationOf reads one visible Application and returns the authoritative
+// identity and version a pinned entry references (DASH-C-30). A missing or
+// invisible instance answers ErrInstanceInvisible so the caller does not
+// disclose which one it was; an incomplete basis is a failure, never a
+// reference with empty fields.
+func (c *Client) ApplicationOf(ctx context.Context, instance Instance) (ApplicationTarget, error) {
+	if c.account == "" {
+		return ApplicationTarget{}, ErrNoAccount
+	}
+	if instance.Namespace == "" || instance.Application == "" {
+		return ApplicationTarget{}, ErrInvalidInstance
+	}
+	query := url.Values{}
+	query.Set("apiVersion", v1beta1.GroupVersion.String())
+	query.Set("namespace", instance.Namespace)
+	payload, failure := c.get(ctx, "/api/v1/resources/Application/"+url.PathEscape(instance.Application), query)
+	if failure != nil {
+		if failure.Status == http.StatusNotFound {
+			return ApplicationTarget{}, ErrInstanceInvisible
+		}
+		return ApplicationTarget{}, failure
+	}
+	var read projection
+	if err := json.Unmarshal(payload, &read); err != nil {
+		return ApplicationTarget{}, &Failure{Status: http.StatusBadGateway}
+	}
+	object := objectOf(read.Object)
+	if object.GetName() != instance.Application || object.GetNamespace() != instance.Namespace {
+		return ApplicationTarget{}, &Failure{Status: http.StatusBadGateway}
+	}
+	uid := string(object.GetUID())
+	version := object.GetResourceVersion()
+	if uid == "" || version == "" {
+		return ApplicationTarget{}, &Failure{Status: http.StatusBadGateway}
+	}
+	return ApplicationTarget{
+		Namespace:       instance.Namespace,
+		Name:            instance.Application,
+		UID:             uid,
+		ResourceVersion: version,
+	}, nil
+}
+
 // ShortcutEntry is one stored shortcut as a write judges it: the account it belongs to
 // and the version a change or removal must match (DASH-C-82, KOSD-C-12). An
 // entry that is gone answers ErrShortcutUnknown; an unreadable entry source
@@ -140,6 +217,12 @@ type ShortcutEntry struct {
 	Owner string
 	// Version is the stored resource version the caller confirmed.
 	Version string
+	// Application is the stored display application name.
+	Application string
+	// ApplicationRef is the stored spec.applicationRef map, nil for a legacy
+	// entry that carries no reference. An ordinary update preserves it rather
+	// than replacing it with a new registration (DASH-C-30).
+	ApplicationRef map[string]any
 }
 
 // EntryOf reads one entry for a write. The version it returns is the one the
@@ -160,7 +243,16 @@ func (c *Client) EntryOf(ctx context.Context, namespace, name string) (ShortcutE
 	if err != nil {
 		return ShortcutEntry{}, ErrShortcutUnknown
 	}
-	return ShortcutEntry{Owner: spec.Owner, Version: object.GetResourceVersion()}, nil
+	reference, _, err := unstructured.NestedMap(object.Object, "spec", "applicationRef")
+	if err != nil {
+		reference = nil
+	}
+	return ShortcutEntry{
+		Owner:          spec.Owner,
+		Version:        object.GetResourceVersion(),
+		Application:    spec.Application,
+		ApplicationRef: reference,
+	}, nil
 }
 
 // instanceRead reports whether the session can see one instance. The
@@ -175,6 +267,7 @@ func (c *Client) instanceRead(ctx context.Context, instance Instance) (instanceR
 	for _, item := range applications {
 		if item.Ref.Namespace == instance.Namespace && item.Ref.Name == instance.Application {
 			read.visible = true
+			read.uid = string(objectOf(item.Object).GetUID())
 			break
 		}
 	}

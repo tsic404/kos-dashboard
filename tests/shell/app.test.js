@@ -133,6 +133,7 @@ function routesFor({ pages = registryWithReports, session = () => reply(200, own
     "GET /api/v1/auth/session": session,
     "GET /api/v1/pages": () => reply(200, pages),
     "GET /api/v1/desktop": () => reply(200, page()),
+    "POST /api/v1/desktop-entries/legacy-removal/selections:read": () => reply(200, { selections: [] }),
     "GET /api/v1/pages/appstore": () => reply(200, appstorePage),
     "GET /api/v1/pages/reports": () => reply(200, reportsPage),
     "GET /api/v1/resources/Application/notes?namespace=apps": () =>

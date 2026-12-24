@@ -5,6 +5,7 @@
 ## 会话与写请求
 
 - 登录成功后，BFF 把控制面令牌封进 `kos_bff_session` Cookie，并下发 `kos_bff_csrf` Cookie。
+- 控制面为控制台登录签发及退出清除的 `__Host-kos_console_session` `Set-Cookie` 由 BFF 原样递交给浏览器；BFF 不改签、不放入可读正文，也不因普通代理或旧会话 Cookie 替换它（DASH-C-89、KOSD-C-136）。
 - 写请求需要 `X-CSRF-Token`，其值取自 `kos_bff_csrf`。会话 Cookie 单独不能完成写操作。
 - 应用令牌的读取代理不要求会话 Cookie，也不替换令牌（KOSD-C-75、KOSD-C-87）。
 
@@ -13,7 +14,11 @@
 | 路由 | 语义 |
 |---|---|
 | `POST /api/v1/auth/login` | 登录代理；令牌留在 BFF 的密封 Cookie 里，响应不回传令牌（KOSD-C-63） |
-| `POST /api/v1/auth/logout` | 退出代理并清除会话 Cookie |
+| `POST /api/v1/auth/logout` | 退出代理，撤销控制面会话并清除 BFF 会话 Cookie；控制面的原控制台 Cookie 清除头原样递给浏览器 |
+| `POST /api/v1/desktop-entries/legacy-removal/selections:read` | 匿名遗留移除：原样转发到 kosd 受信入口（DASH-C-88、KOSD-C-132） |
+| `POST /api/v1/desktop-entries/legacy-removal/handles:exchange` | 匿名遗留移除：原样转发到 kosd 受信入口（DASH-C-88、KOSD-C-132） |
+| `POST /api/v1/desktop-entries/legacy-removal/requests` | 匿名遗留移除：原样转发到 kosd 受信入口（DASH-C-88、KOSD-C-132） |
+| `GET /api/v1/desktop-entries/legacy-removal/requests/{requestId}` | 匿名遗留移除结果读回：原样转发到 kosd 受信入口（DASH-C-88、KOSD-C-132） |
 | `GET /api/v1/desktop` | 桌面页投影（DASH-C-52） |
 | `GET /api/v1/desktop/shortcuts?namespace=&application=` | 当前会话账号在该程序实例上的本人桌面条目：`items` 每项含条目标识 `id`、稳定实例引用 `instanceRef` 与显示名 `displayName`；两个参数都必填，账号取自会话、不接受代查。无本人条目答 `"items": []`（非 `null`）；实例不可见或不存在时不披露条目，同样答空集合；只有条目来源不可读时才保留控制面拒绝（DASH-C-84、DASH-AC-83） |
 | `GET /api/v1/stream` | 事件 SSE；读取失败时保留上次观测并标陈旧（KOSD-C-13、KOSD-C-64） |
@@ -58,3 +63,13 @@
 - 角色：条目类的写者按 C-59 默认是全局 Owner；类级授权无法表达「只写本人条目」，因此不再放宽到其他角色，本人限制由上面的受信写路径执行。
 - 集合写入：`POST /api/v1/plan-requests`、`POST /api/v1/apply-requests` 的 `objects` 里若含桌面条目，BFF 直接拒绝（该路径没有逐条的归属与目标判定）；不含桌面条目的集合写入不受影响。
 - 升级：本版本之前写入的条目没有 `spec.owner`。这类条目不进入任何账号的本人读取（含全局 Owner），BFF 也不本地拦下对它的写入：改写与移除照常带上 `If-Match` 交控制面按其自身规则裁定，报文体若指定了归属则被拒绝，BFF 不会把条目改成某个账号的。
+
+## 匿名遗留移除的转发
+
+四个 `legacy-removal` 路由由 BFF 独立转发到 kosd 控制面 API 进程承载的受信入口，不经过本地会话、CSRF 或来源判定（DASH-C-88、DASH-C-89、KOSD-C-132）。
+
+- 原方法、路径、查询、正文、`Content-Type` 与 `Origin` 保持不变；BFF 不按 `Origin` 拦截 POST，也不补写该头。外来、缺失与字面值 `null` 的来源都由受信入口判定。
+- 只从入站 `Cookie` 转发名称与值原样匹配的 `__Host-kos_console_session`，保留其重复与顺序；不转发 `kos_bff_session` 或其他 Cookie，不转发入站 `Authorization`，也不生成替代 Bearer。原 Cookie 缺失或重复时保持缺失或重复，交给受信入口拒绝。
+- 响应原样镜像受信入口的 HTTP 状态、正文、`Allow`（如有）与 `Cache-Control`，包括 `403 legacy_removal_forbidden`、`405 method_not_allowed` 与 `503` 错误包络；BFF 不把拒绝或暂停转换为空选择，不缓存、不记录凭据明文，也不走私有 8443。
+- BFF 自身构造请求或连接上游失败时也返回 `KOSD-C-135` 包络：`502`、`objectRef: null`、`requires_user_action`、`retryable: true`、`Cache-Control: no-store`，`stage` 按路由取 `select`/`exchange`/`submit`/`result`；交换与提交可能已经到达受信入口，`sideEffects` 置 `unknown`，选择与结果读回为 `none`。
+- 普通控制面代理与应用令牌通路保持原规则：仍以 Bearer 上送并剥离入站 Cookie，不转交原控制台 Cookie。

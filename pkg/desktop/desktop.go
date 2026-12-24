@@ -565,23 +565,37 @@ func resolveEntries(entries []projection, applications map[string]*unstructured.
 	resolved := make([]Entry, 0, len(entries))
 	for _, item := range entries {
 		entry := objectOf(item.Object)
+		// The normal desktop shows only entries whose complete reference binds
+		// this exact application instance. A legacy entry, or one still bound
+		// to an old UID, is not a shortcut of a same-name replacement and never
+		// renders as one (DASH-C-30, ADR-059).
+		reference, ok := dock.ApplicationReferenceOf(entry)
+		if !ok {
+			continue
+		}
 		spec, err := dock.SpecOf(entry)
 		if err != nil {
 			continue
 		}
-		application, installed := applications[keyOf(item.Ref.Namespace, spec.Application)]
-		if !installed {
+		application, installed := applications[keyOf(item.Ref.Namespace, reference.Name)]
+		if !installed || string(application.GetUID()) != reference.UID {
 			continue
 		}
 		view, err := dock.Resolve(entry, application, byNamespace[item.Ref.Namespace])
 		if err != nil {
 			continue
 		}
+		displayName := spec.DisplayName
+		if displayName == "" {
+			// A complete reference may omit the display application field; the
+			// reference name is then the readable label (DASH-C-30).
+			displayName = reference.Name
+		}
 		rendered := Entry{
 			Name:        item.Ref.Name,
 			Namespace:   item.Ref.Namespace,
-			Application: spec.Application,
-			DisplayName: spec.DisplayName,
+			Application: reference.Name,
+			DisplayName: displayName,
 			Icon:        spec.Icon,
 			Visibility:  spec.Visibility,
 			Order:       spec.Order,

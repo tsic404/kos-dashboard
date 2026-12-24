@@ -3,10 +3,12 @@ package desktop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -95,19 +97,45 @@ func answerAccepted(w http.ResponseWriter, _ *http.Request) {
 func visible(namespace, name string) read {
 	return read{
 		ref: Ref{Kind: "Application", Namespace: namespace, Name: name}, observedAt: fixedNow.Add(-time.Minute),
-		object: object(namespace, name, nil, map[string]any{"phase": "Ready"}),
+		object: applicationObject(namespace, name, map[string]any{"phase": "Ready"}),
 	}
 }
 
-// entry is one stored desktop entry with the given account as its owner.
+// entry is one stored desktop entry with the given account as its owner,
+// pinned to the fixture instance through a complete UID-backed reference.
 func entry(namespace, name, application, owner, displayName string) read {
-	spec := map[string]any{"application": application, "owner": owner}
+	spec := map[string]any{
+		"application": application, "owner": owner,
+		"applicationRef": fixtureApplicationReference(namespace, application),
+	}
 	if displayName != "" {
 		spec["displayName"] = displayName
 	}
 	return read{
 		ref: Ref{Kind: "DesktopEntry", Namespace: namespace, Name: name}, observedAt: fixedNow.Add(-time.Minute),
 		object: object(namespace, name, spec, nil),
+	}
+}
+
+// legacyEntry is one stored entry that carries no application reference, so it
+// is never a normal shortcut of the instance it names (DASH-C-30, ADR-059).
+func legacyEntry(namespace, name, application, owner string) read {
+	return read{
+		ref: Ref{Kind: "DesktopEntry", Namespace: namespace, Name: name}, observedAt: fixedNow.Add(-time.Minute),
+		object: object(namespace, name, map[string]any{"application": application, "owner": owner}, nil),
+	}
+}
+
+// oldInstanceEntry is one entry whose complete reference binds an application
+// UID that a same-name replacement no longer carries (DASH-C-30).
+func oldInstanceEntry(namespace, name, application, owner string) read {
+	reference := fixtureApplicationReference(namespace, application)
+	reference["uid"] = "uid-" + namespace + "-" + application + "-old"
+	return read{
+		ref: Ref{Kind: "DesktopEntry", Namespace: namespace, Name: name}, observedAt: fixedNow.Add(-time.Minute),
+		object: object(namespace, name, map[string]any{
+			"application": application, "owner": owner, "applicationRef": reference,
+		}, nil),
 	}
 }
 
@@ -125,6 +153,8 @@ func TestShortcutRead__ReturnsOnlyTheCallersOwnEntriesForTheInstance(t *testing.
 			entry("default", "alice-media-a", "media", "alice", "媒体库 A"),
 			entry("default", "bob-media", "media", "bob", "媒体库"),
 			entry("default", "legacy-media", "media", "", "旧条目"),
+			legacyEntry("default", "alice-legacy", "media", "alice"),
+			oldInstanceEntry("default", "alice-old", "media", "alice"),
 			entry("default", "alice-files", "files", "alice", "文件"),
 		}),
 	})
@@ -283,6 +313,130 @@ func TestShortcutEntry__AnswersTheOwnersAccountAndVersion(t *testing.T) {
 	}
 	if _, err := newClient(t, server).EntryOf(t.Context(), "default", "shortcut-missing"); err != ErrShortcutUnknown {
 		t.Fatalf("missing entry error = %v, want a missing shortcut", err)
+	}
+}
+
+func TestApplicationOf__ReturnsTheAuthoritativeIdentityAndVersion(t *testing.T) {
+	server, calls := shortcutPlane(t, map[string]http.HandlerFunc{
+		"GET /api/v1/resources/Application/media": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ref":        map[string]any{"kind": "Application", "namespace": "default", "name": "media"},
+				"observedAt": fixedNow.Add(-time.Minute),
+				"object": map[string]any{
+					"metadata": map[string]any{
+						"name": "media", "namespace": "default",
+						"uid": "media-uid", "resourceVersion": "11",
+					},
+				},
+			})
+		},
+	})
+
+	target, err := newClient(t, server).ApplicationOf(t.Context(), Instance{Namespace: "default", Application: "media"})
+	if err != nil {
+		t.Fatalf("read the application target: %v", err)
+	}
+	want := ApplicationTarget{Namespace: "default", Name: "media", UID: "media-uid", ResourceVersion: "11"}
+	if target != want {
+		t.Fatalf("target = %+v, want %+v", target, want)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("calls = %+v, want one authoritative read", *calls)
+	}
+	call := (*calls)[0]
+	if call.Path != "/api/v1/resources/Application/media" || call.Query.Get("namespace") != "default" ||
+		call.Query.Get("apiVersion") != "kos.tsic.top/v1beta1" {
+		t.Fatalf("read = %+v, want the visible Application in the entry's namespace", call)
+	}
+}
+
+func TestApplicationOf__AnswersAnInvisibleInstanceAsInvisible(t *testing.T) {
+	server, _ := shortcutPlane(t, map[string]http.HandlerFunc{
+		"GET /api/v1/resources/Application/secret": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"missing","stage":"read","retryable":false,"requiresUserAction":false,"sideEffects":"none"}}`))
+		},
+	})
+
+	_, err := newClient(t, server).ApplicationOf(t.Context(), Instance{Namespace: "default", Application: "secret"})
+	if !errors.Is(err, ErrInstanceInvisible) {
+		t.Fatalf("invisible application error = %v, want %v", err, ErrInstanceInvisible)
+	}
+}
+
+func TestApplicationOf__RefusesAnIncompleteAuthoritativeBasis(t *testing.T) {
+	cases := []struct {
+		name      string
+		namespace string
+		uid       string
+		version   string
+	}{
+		{name: "missing uid", namespace: "default", version: "11"},
+		{name: "missing version", namespace: "default", uid: "media-uid"},
+		{name: "wrong namespace", namespace: "other", uid: "media-uid", version: "11"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			server, _ := shortcutPlane(t, map[string]http.HandlerFunc{
+				"GET /api/v1/resources/Application/media": func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ref":        map[string]any{"kind": "Application", "namespace": "default", "name": "media"},
+						"observedAt": fixedNow.Add(-time.Minute),
+						"object": map[string]any{
+							"metadata": map[string]any{
+								"name": "media", "namespace": testCase.namespace,
+								"uid": testCase.uid, "resourceVersion": testCase.version,
+							},
+						},
+					})
+				},
+			})
+
+			_, err := newClient(t, server).ApplicationOf(t.Context(), Instance{Namespace: "default", Application: "media"})
+			failure, ok := err.(*Failure)
+			if !ok || failure.Status != http.StatusBadGateway {
+				t.Fatalf("incomplete basis error = %v, want a 502 failure", err)
+			}
+		})
+	}
+}
+
+func TestShortcutEntry__KeepsTheStoredApplicationReference(t *testing.T) {
+	stored := map[string]any{
+		"group": "kos.tsic.top", "kind": "Application", "namespace": "default",
+		"name": "media", "uid": "media-uid", "resourceVersion": "11",
+	}
+	server, _ := shortcutPlane(t, map[string]http.HandlerFunc{
+		"GET /api/v1/resources/DesktopEntry/shortcut-alice": entryAnswered(map[string]any{
+			"metadata": map[string]any{"name": "shortcut-alice", "namespace": "default", "resourceVersion": "7"},
+			"spec": map[string]any{
+				"application": "media", "owner": "alice",
+				"applicationRef": stored,
+			},
+		}),
+		"GET /api/v1/resources/DesktopEntry/shortcut-legacy": entryAnswered(map[string]any{
+			"metadata": map[string]any{"name": "shortcut-legacy", "namespace": "default", "resourceVersion": "8"},
+			"spec":     map[string]any{"application": "media", "owner": "alice"},
+		}),
+	})
+
+	context := t.Context()
+	entry, err := newClient(t, server).EntryOf(context, "default", "shortcut-alice")
+	if err != nil {
+		t.Fatalf("read the stored entry: %v", err)
+	}
+	if entry.Application != "media" || !reflect.DeepEqual(entry.ApplicationRef, stored) {
+		t.Fatalf("entry = %+v, want the stored application and complete reference", entry)
+	}
+	legacy, err := newClient(t, server).EntryOf(context, "default", "shortcut-legacy")
+	if err != nil {
+		t.Fatalf("read the legacy entry: %v", err)
+	}
+	if legacy.Application != "media" || legacy.ApplicationRef != nil {
+		t.Fatalf("legacy entry = %+v, want no application reference", legacy)
 	}
 }
 

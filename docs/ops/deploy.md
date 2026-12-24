@@ -4,9 +4,21 @@
 
 ## 构建发行物
 
+控制器后端镜像由 `Dockerfile.controller` 构建（进程入口 `cmd/kos-dashboard-controller`，监听私有 8443），推送到集群可拉取的仓库后取得 digest：
+
 ```sh
-make package
+docker build -f Dockerfile.controller -t <registry>/kos-dashboard-controller:<tag> .
+docker push <registry>/kos-dashboard-controller:<tag>
 ```
+
+发布包用 digest 固定的控制器镜像打包：
+
+```sh
+make package \
+  CONTROLLER_IMAGE=<registry>/kos-dashboard-controller@sha256:<digest>
+```
+
+`CONTROLLER_IMAGE` 省略（或直接执行 `make package`）时只打印警告，包不声明控制器运行时，安装后组件停在 `Degraded`（条件 `ControllerRuntimeMissing`）；这是源码树的构建形态，不是发布包。传入标签而非 digest 会被打包器拒绝。
 
 写出：
 
@@ -28,13 +40,23 @@ make package
    ```
 
    `port-forward` 把本地端口接到该 Deployment 的 Pod。示例用 18080 以免和本机已运行的 BFF（例如 README 快速开始里的 `go run`）抢 8080；先用 `ss -ltn 'sport = :18080'` 确认它空闲，被占用就换一个空闲端口，并让 `curl` 用同一个端口。端口被别的进程占着时 `port-forward` 会报 `address already in use`，而直接 `curl` 那个端口读到的是另一个进程的应答。也可以从集群内用 `http://kos-dashboard.kos-system.svc:8080/healthz`，或在有入口时用该入口地址。`rollout status` 与 `/healthz` 都只说明 BFF 进程可用，不说明控制面已装载桌面扩展。
-3. 执行 `kubectl apply -f dist/kos-dashboard-systemcomponent.yaml` 提交装载声明。这一步只提交声明，**不保证装载成功**：只有扩展运行时为 `desktop-entry` 控制器提供了后端，`DesktopEntry` 对象类与桌面页才注册、组件才转为就绪；缺少后端时组件停在 `Degraded`（条件 `ControllerRuntimeMissing`），桌面投影返回 `capability_missing`。装载后请核对组件就绪，再按 README 的「验证状态与就绪判定」确认真实桌面。
+3. 执行 `kubectl apply -f dist/kos-dashboard-systemcomponent.yaml` 提交装载声明。装载后安装身份按声明启动独立控制器后端；后端就绪、入口可接收轮次且权限覆盖声明后组件的 `ControllerReady` 为 True，组件转为 `Ready`。控制器声明了 `DesktopEntry` 的共享类删除请求；安装未提供与之匹配的批准时，控制面按 KOSD-C-126 报 `ControllerUnavailable`，组件不就绪。包没有运行声明（漏传 `CONTROLLER_IMAGE`）时组件停在 `Degraded`（条件 `ControllerRuntimeMissing`），桌面投影返回 `capability_missing`。装载后请核对组件就绪，再按 README 的「验证状态与就绪判定」确认真实桌面。
 
 `-frame-origin` 每个已安装窗口应用各一条，取值是该应用声明里的入口 origin。未列出的应用窗口会被 CSP 拒绝，这是 KOSD-F-18 的预期行为，不是缺陷。`-console-origin` 必须是浏览器访问控制台所用的 origin；应用入口不得与它相同。
 
 ## 控制器后端
 
-扩展包声明了 `desktop-entry` 控制器及其管理的 `DesktopEntry` 对象类，但包本身不携带控制器运行镜像。部署必须由扩展运行时提供该控制器的后端；缺少时 `SystemComponent` 的条件会报 `ControllerRuntimeMissing`，状态停在 `Degraded`，桌面投影返回 `capability_missing`。不要把 BFF 的 `/healthz` 通过当作桌面控制器已就绪。
+扩展包声明 `desktop-entry` 控制器、其管理的 `DesktopEntry` 对象类（观察内核 `Application`）、`runtime.image`（KOSD-C-106）与 `DesktopEntry` 的 `runtime.sharedClassDelete` 请求（KOSD-C-107；要求框架 API `1.3` 及以上）。同集群发行安装按声明启动独立工作负载、专用 ServiceAccount 与 Service，在私有 HTTPS 8443 暴露：
+
+- `GET /readyz`：可接收轮次时返回 204，否则 503；不产生业务写入（KOSD-C-109）。
+- `POST /reconcile`：接收 `{group, resource, namespace, name}` 触发，串行执行一轮条目调和；完成返回 204，目标类越界返回 403，未完成或正在停止返回 503（KOSD-C-109）。
+- `POST /internal/v1/desktop-entry/inventory:query`：接收 `{requestId, installationUID, namespace, writeFence}` 的 KOSD-C-128 内部盘点查询；对关闭排空的围栏执行完整分页盘点、分类与清理、最终重列，返回 200 JSON（`gateState` 为 `pending`、`passed` 或 `source_unavailable`，200 本身不表示过门）；请求字段或类型错误返回 400，正在停止返回 503。只供受信入口调用。
+
+入口只接受安装签发并登记的当前启用实例 mTLS 客户端证书。后端以自身身份直连运行内核读取 `Application`、写本扩展 API 组的 `DesktopEntry`；它不持有 BFF 会话密钥，也不使用控制面凭据交付入口——安装传给所有后端的 `-control-plane-url`、`-control-plane-ca` 被接受但不使用。安装传入 `-address :8443`、`-tls-cert`、`-tls-key`、`-client-ca`（证书挂载在 `/var/run/kos/...`）；本地运行可另给 `-kubeconfig`，空值使用集群内身份。
+
+BFF 登录与退出原样递交 kosd 为 `__Host-kos_console_session` 签发的 `Set-Cookie`；四个 `legacy-removal` 公开路由只转发该原 Cookie、`Origin`、正文与请求 ID 到控制面 API 进程的受信入口，不转交 BFF 会话 Cookie 或 `Authorization`（DASH-C-88、DASH-C-89）。
+
+包未声明运行镜像或后端未就绪时，`SystemComponent` 的条件报 `ControllerRuntimeMissing` 等原因；共享类删除请求没有有效安装批准或被拒时按 KOSD-C-126 报 `ControllerUnavailable`。两种情况下组件都不就绪，桌面投影返回 `capability_missing`。不要把 BFF 的 `/healthz` 通过当作桌面控制器已就绪。
 
 ## 会话密钥
 
