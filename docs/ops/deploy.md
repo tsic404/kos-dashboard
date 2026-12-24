@@ -16,7 +16,7 @@ make package
 
 ## 部署 BFF
 
-部署清单在 `deploy/kos-dashboard.yaml`，镜像由 `Dockerfile` 构建。清单已经给出必需输入：`-address`、`-upstream`、`-console-origin`、`-app-assets-root`。
+部署清单在 `deploy/kos-dashboard.yaml`，其中的 `ghcr.io/tsic404/kos-dashboard:v0.1.0` 只有在对应提交已由 `main` 推送发布、并显式推送 `v0.1.0` 标签后才会存在；`main` 推送本身只写 `sha-<7 位提交>` 与 `main`。部署前还要按 kosd 的[发布页](https://github.com/tsic404/kosd/blob/main/docs/release.md)完成该包首次公开设置，否则匿名拉取失败。也可由本仓 `Dockerfile` 本地构建。清单已经给出必需输入：`-address`、`-upstream`、`-console-origin`、`-app-assets-root`。
 
 1. 把 `dist/kos-dashboard-<version>.tar.gz` 放到控制面所在节点的 `/var/lib/kosd/packages`。
 2. 按实际控制台 origin 和应用资产目录核对清单里的 `-console-origin`、`-upstream`、`-app-assets-root`，再执行 `kubectl apply -f deploy/kos-dashboard.yaml` 提交 Service 与 Deployment。清单只建 ClusterIP Service，集群外不能直接访问；探活要打到这个 Deployment，例如临时端口转发（另开一个终端保持转发）：
