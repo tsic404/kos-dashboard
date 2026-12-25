@@ -22,7 +22,16 @@ import {
   withSort,
 } from "./preferences.js";
 import { RECENT_STORE, readRecent, recordRecent } from "./recent.js";
-import { renderBoot, renderLogin, renderShell } from "./render.js";
+import { installEntryOf, renderBoot, renderLogin, renderPasswordChange, renderShell } from "./render.js";
+import {
+  buildInstallManifest,
+  catalogueStatus,
+  configStructure,
+  defaultInstallDraft,
+  findCatalogueEntry,
+  normalizeInstallDraft,
+  validateInstallDraft,
+} from "./install.js";
 import { subscribeStream } from "./stream.js";
 import { DESKTOP_PAGE_ID, findPage, firstPage, sourceOf } from "./registry.js";
 import { createWindowSession, emptySession, windowById, windowsOf as windowSet } from "./windows.js";
@@ -57,6 +66,9 @@ export function createApp({
   // preflightPollMs bounds how long an accepted preflight waits for the next
   // browser event before it reads its result again.
   preflightPollMs = 2000,
+  // installPollMs bounds how long an accepted install waits for the next
+  // browser event before it reads its application progress again.
+  installPollMs = 2000,
   // liveness overrides the frame host's wait for the handshake and for the
   // application's next `alive`; the defaults are the contract's own (DASH-C-74).
   liveness = {},
@@ -119,6 +131,13 @@ export function createApp({
     // the row it belongs to, and the acceptance the confirm control produced
     // (APPSTORE-C-84, KOSD-C-120, KOSD-C-122).
     preflight: null,
+    // install is the one catalogue install wizard the app-center page is
+    // showing: the draft, the plan and the readback of its accepted application
+    // (APPSTORE-C-82, APPSTORE-C-83).
+    install: null,
+    // passwordPending disables the first-login password form while its write
+    // is in flight.
+    passwordPending: false,
     // The tray's panel, its last read of the notification centre and the
     // appearance the browser shows (DASH-C-79, DASH-C-81).
     trayOpen: false,
@@ -169,6 +188,7 @@ export function createApp({
   let pendingLayout = null;
   let isWritingLayout = false;
   let preflightPoll = null;
+  let installPoll = null;
   // sessionEpoch changes whenever the session ends, so a write started for one
   // session cannot settle the next session's layout state.
   let sessionEpoch = 0;
@@ -189,6 +209,14 @@ export function createApp({
     applyAppearance();
     if (!state.session) {
       root.innerHTML = renderLogin({ error: state.error });
+      return;
+    }
+    if (state.session.mustChangePassword) {
+      root.innerHTML = renderPasswordChange({
+        username: state.session.username || "",
+        error: state.error,
+        pending: state.passwordPending,
+      });
       return;
     }
     state.recent = readRecent(storage, recentStore());
@@ -228,6 +256,10 @@ export function createApp({
       return;
     }
     state.error = null;
+    if (state.session.mustChangePassword) {
+      render();
+      return;
+    }
     await loadSurfaces();
     if (!state.session) {
       render();
@@ -295,6 +327,8 @@ export function createApp({
     state.changes = null;
     state.preflight = null;
     clearPreflightPoll();
+    state.install = null;
+    clearInstallPoll();
     if (!findPage(state.registry, pageId)) {
       state.error = pageNotFound();
       render();
@@ -363,6 +397,9 @@ export function createApp({
     state.answer = null;
     state.changes = null;
     state.preflight = null;
+    state.install = null;
+    state.passwordPending = false;
+    clearInstallPoll();
     clearPreflightPoll();
     state.trayOpen = false;
     state.trayCenter = null;
@@ -653,8 +690,92 @@ export function createApp({
       render();
       return;
     }
+    if (state.session.mustChangePassword) {
+      state.error = null;
+      render();
+      return;
+    }
     await loadSurfaces();
     await openRegistry(state.requested);
+  }
+
+  // changePassword replaces the first-login one-time password before any
+  // surface or stream is opened (KOSD-C-63). The session stays in the
+  // browser, so only the change's success decides whether the desktop opens.
+  async function changePassword(currentPassword, newPassword, confirmPassword) {
+    if (!state.session || state.passwordPending) return;
+    const current = String(currentPassword ?? "");
+    const next = String(newPassword ?? "");
+    const confirm = String(confirmPassword ?? "");
+    if (current === "") {
+      state.error = inputFailure("请输入当前口令");
+      render();
+      return;
+    }
+    if (next === "") {
+      state.error = inputFailure("请输入新口令");
+      render();
+      return;
+    }
+    if (next !== confirm) {
+      state.error = inputFailure("两次输入的新口令不一致");
+      render();
+      return;
+    }
+    state.error = null;
+    state.passwordPending = true;
+    render();
+    try {
+      await api.changePassword(current, next);
+    } catch (failure) {
+      state.passwordPending = false;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        state.error = null;
+      } else {
+        state.error = failure;
+      }
+      render();
+      return;
+    }
+    // The control plane clears the flag on success. Re-read the session and
+    // only open the desktop once the answer proves the flag cleared; a failed
+    // re-read keeps the gate so an unconfirmed session never fails open.
+    let session = null;
+    try {
+      session = await api.session();
+    } catch (failure) {
+      state.passwordPending = false;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        state.error = null;
+        render();
+        return;
+      }
+      if (failure && failure.code === "password_change_required") {
+        state.error = inputFailure("口令修改尚未生效，请重试");
+      } else {
+        state.error = failure && failure.message ? failure : inputFailure("无法确认会话状态，请重试");
+      }
+      render();
+      return;
+    }
+    if (!session || session.mustChangePassword !== false) {
+      state.passwordPending = false;
+      state.error = inputFailure("口令修改尚未生效，请重试");
+      render();
+      return;
+    }
+    state.session = session;
+    state.passwordPending = false;
+    state.error = null;
+    await loadSurfaces();
+    if (!state.session) {
+      render();
+      return;
+    }
+    await openRegistry(state.requested);
+    await openDeepLink();
   }
 
   // logout revokes the session and returns to the sign-in form.
@@ -1331,6 +1452,397 @@ export function createApp({
     return new Failure(400, { error: { code: "action_unavailable", message, stage: "validate" } });
   }
 
+  function inputFailure(message) {
+    return new Failure(400, { error: { code: "invalid_field", message, stage: "validate" } });
+  }
+
+  function newFormInstall(page, key, entry) {
+    return {
+      key,
+      pageId: page.id,
+      entryId: typeof entry.id === "string" ? entry.id : "",
+      entrySource: typeof entry.source === "string" ? entry.source : "",
+      stage: "form",
+      draft: defaultInstallDraft(entry),
+      errors: {},
+      plan: null,
+      refusal: null,
+      failure: null,
+      manifest: null,
+      typedConfig: null,
+      target: null,
+      confirming: false,
+      confirmFailure: null,
+      accepted: null,
+      result: null,
+      polling: false,
+    };
+  }
+
+  function installAccess() {
+    const page = state.page;
+    const actions = page && Array.isArray(page.actions) ? page.actions : [];
+    return {
+      actions,
+      role: state.session && state.session.role ? state.session.role : "",
+      readOnly: Boolean(page && page.readOnly),
+    };
+  }
+
+  function fieldIsSensitive(entry, name) {
+    return configStructure(entry).fields.some((field) => field.name === name && field.sensitive);
+  }
+
+  // readInstallForm reads the controls the user sees and keeps an already
+  // entered write-only value when the password input is left blank, so a
+  // validation or preflight round-trip never forces the secret to be retyped.
+  function readInstallForm(form, entry, active) {
+    const previous = active && active.draft ? active.draft : null;
+    const draft = normalizeInstallDraft(entry, previous);
+    const elements = form && form.elements ? Array.from(form.elements) : [];
+    for (const element of elements) {
+      if (!element || typeof element.getAttribute !== "function") continue;
+      const meta = element.getAttribute("data-install-meta");
+      if (meta === "name") {
+        draft.name = String(element.value ?? "");
+        continue;
+      }
+      if (meta === "namespace") {
+        draft.namespace = String(element.value ?? "");
+        continue;
+      }
+      const field = element.getAttribute("data-install-field");
+      if (!field) continue;
+      const isSwitch = element.getAttribute("data-install-control") === "switch" || element.type === "checkbox";
+      if (isSwitch) {
+        draft.fields[field] = Boolean(element.checked);
+        continue;
+      }
+      if (element.value !== "") {
+        draft.fields[field] = String(element.value ?? "");
+        continue;
+      }
+      if (previous && previous.fields && typeof previous.fields[field] === "string" && previous.fields[field] !== "" && fieldIsSensitive(entry, field)) {
+        draft.fields[field] = previous.fields[field];
+        continue;
+      }
+      draft.fields[field] = "";
+    }
+    return draft;
+  }
+
+  function submitInstallForm(form) {
+    if (!form || typeof form.getAttribute !== "function") return undefined;
+    const key = form.getAttribute("data-install-form") || "";
+    const page = state.page;
+    const found = findCatalogueEntry(page, key);
+    if (!found) {
+      state.error = inputFailure("条目已不在当前页面，请重新读取");
+      render();
+      return undefined;
+    }
+    const active = state.install && state.install.pageId === page.id && state.install.key === key ? state.install : null;
+    const draft = readInstallForm(form, found.entry, active);
+    return preflightInstall(key, draft);
+  }
+
+  // preflightInstall validates the generated form and reads the plan request
+  // the control plane answers without writing anything (KOSD-C-62).
+  async function preflightInstall(key, draftInput) {
+    const page = state.page;
+    if (!page || !state.session) return;
+    if (state.install && state.install.stage === "preflight" && state.install.key === key) return;
+    const found = findCatalogueEntry(page, key);
+    if (!found) {
+      state.error = inputFailure("条目已不在当前页面，请重新读取");
+      render();
+      return;
+    }
+    const { item, entry } = found;
+    const status = catalogueStatus(entry);
+    if (!status.installable) {
+      state.error = inputFailure(status.reason);
+      render();
+      return;
+    }
+    const action = installEntryOf(item, installAccess());
+    if (!action) {
+      state.error = inputFailure("当前会话没有安装入口");
+      render();
+      return;
+    }
+    const draft = normalizeInstallDraft(entry, draftInput);
+    const validation = validateInstallDraft(entry, draft);
+    clearInstallPoll();
+    if (!validation.ok) {
+      const failed = newFormInstall(page, key, entry);
+      failed.draft = draft;
+      failed.errors = validation.errors;
+      state.install = failed;
+      render();
+      return;
+    }
+    const manifest = buildInstallManifest(entry, draft, validation.values);
+    const install = {
+      ...newFormInstall(page, key, entry),
+      stage: "preflight",
+      draft,
+      manifest,
+      typedConfig: validation.values,
+      target: { name: manifest.metadata.name, namespace: manifest.metadata.namespace },
+    };
+    state.install = install;
+    state.error = null;
+    render();
+    const epoch = sessionEpoch;
+    let answer = null;
+    try {
+      answer = await api.write("POST", "/api/v1/plan-requests", { objects: [manifest] });
+    } catch (failure) {
+      if (state.install !== install || sessionEpoch !== epoch) return;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      install.stage = "preflight-failed";
+      install.failure = failure;
+      render();
+      return;
+    }
+    if (state.install !== install || sessionEpoch !== epoch) return;
+    const plan = answer && typeof answer.plan === "object" && answer.plan !== null ? answer.plan : null;
+    const answerRefusal = answer && answer.refusal && typeof answer.refusal === "object" ? answer.refusal : null;
+    if (!plan && !answerRefusal) {
+      install.stage = "preflight-failed";
+      install.failure = inputFailure("控制面未返回可用的安装计划");
+      render();
+      return;
+    }
+    install.stage = "plan";
+    install.plan = plan || {};
+    install.refusal = answerRefusal;
+    render();
+  }
+
+  function editInstall(key) {
+    const install = state.install;
+    if (!install || install.key !== key || install.confirming || install.stage === "accepted") return undefined;
+    install.stage = "form";
+    install.errors = {};
+    install.plan = null;
+    install.refusal = null;
+    install.failure = null;
+    install.confirmFailure = null;
+    install.manifest = null;
+    install.typedConfig = null;
+    render();
+    return undefined;
+  }
+
+  function cancelInstall(key) {
+    const install = state.install;
+    if (!install) return undefined;
+    if (key && install.key !== key) return undefined;
+    if (install.confirming) return undefined;
+    clearInstallPoll();
+    state.install = null;
+    render();
+    return undefined;
+  }
+
+  function closeInstall(key) {
+    const install = state.install;
+    if (!install) return undefined;
+    if (key && install.key !== key) return undefined;
+    if (install.confirming) return undefined;
+    clearInstallPoll();
+    state.install = null;
+    render();
+    return undefined;
+  }
+
+  function retryPreflightInstall(key) {
+    const install = state.install;
+    if (!install || install.key !== key || install.stage !== "preflight-failed") return undefined;
+    return preflightInstall(key, install.draft);
+  }
+
+  function sanitizeInstallAfterAccept(install, entry) {
+    for (const field of configStructure(entry).fields) {
+      if (!field.sensitive) continue;
+      if (install.draft && install.draft.fields) delete install.draft.fields[field.name];
+      if (install.typedConfig) delete install.typedConfig[field.name];
+    }
+    install.manifest = null;
+    install.typedConfig = null;
+    install.failure = null;
+    install.confirmFailure = null;
+  }
+
+  // confirmInstall submits the previewed manifest through the page's install
+  // action and then reads progress and result back from the page, never from
+  // the acceptance response alone (APPSTORE-C-76, KOSD-C-33).
+  async function confirmInstall(key) {
+    const page = state.page;
+    const install = state.install;
+    if (!page || !install || install.key !== key || install.stage !== "plan" || install.confirming) return;
+    const found = findCatalogueEntry(page, key);
+    if (!found) {
+      install.confirmFailure = inputFailure("条目已不在当前页面，请重新读取");
+      render();
+      return;
+    }
+    const { item, entry } = found;
+    const status = catalogueStatus(entry);
+    if (!status.installable) {
+      install.confirmFailure = inputFailure(status.reason);
+      render();
+      return;
+    }
+    const action = installEntryOf(item, installAccess());
+    if (!action) {
+      install.confirmFailure = inputFailure("当前会话没有安装入口，请重新读取");
+      render();
+      return;
+    }
+    if (install.refusal) {
+      install.confirmFailure = inputFailure(install.refusal.message || "预检被拒绝，不能确认");
+      render();
+      return;
+    }
+    if (!install.manifest) {
+      install.confirmFailure = inputFailure("缺少已预检的安装请求，请重新预检");
+      render();
+      return;
+    }
+    const targetName = install.target && install.target.name ? install.target.name : "";
+    const targetNamespace = install.target && install.target.namespace ? install.target.namespace : "";
+    const path = installPath(action.path, { name: targetName, namespace: targetNamespace });
+    install.confirming = true;
+    install.confirmFailure = null;
+    state.error = null;
+    render();
+    const epoch = sessionEpoch;
+    let answer = null;
+    try {
+      answer = await api.write(action.method || "POST", path, install.manifest);
+    } catch (failure) {
+      if (state.install !== install || sessionEpoch !== epoch) return;
+      install.confirming = false;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      install.confirmFailure = failure;
+      render();
+      return;
+    }
+    if (state.install !== install || sessionEpoch !== epoch) return;
+    install.confirming = false;
+    if (!answer || answer.accepted !== true) {
+      install.confirmFailure = inputFailure("控制面未受理该安装请求");
+      render();
+      return;
+    }
+    install.stage = "accepted";
+    install.accepted = { idempotent: Boolean(answer.idempotent), ref: answer.ref || null };
+    install.result = null;
+    sanitizeInstallAfterAccept(install, entry);
+    render();
+    await refresh(page.id);
+  }
+
+  function matchesInstalledRow(value, namespace, name) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+      && value.namespace === namespace && value.name === name && typeof value.phase === "string";
+  }
+
+  function findInstalledRow(page, namespace, name) {
+    const items = page && Array.isArray(page.items) ? page.items : [];
+    for (const item of items) {
+      if (!item) continue;
+      const rows = Array.isArray(item.rows) ? item.rows : [];
+      for (const row of rows) {
+        const value = row && row.value && typeof row.value === "object" && !Array.isArray(row.value) ? row.value : row;
+        if (matchesInstalledRow(value, namespace, name)) return value;
+      }
+      const values = Array.isArray(item.value) ? item.value : [];
+      for (const value of values) {
+        if (matchesInstalledRow(value, namespace, name)) return value;
+      }
+    }
+    return null;
+  }
+
+  function installResultTerminal(result) {
+    if (!result) return false;
+    if (result.failure) return true;
+    const phase = result.row && result.row.phase;
+    return phase === "Ready" || phase === "Failed";
+  }
+
+  function clearInstallPoll() {
+    if (installPoll !== null) {
+      clearTimeout(installPoll);
+      installPoll = null;
+    }
+  }
+
+  function scheduleInstallPoll(install) {
+    if (!install || state.install !== install || install.stage !== "accepted") return;
+    if (installResultTerminal(install.result)) return;
+    clearInstallPoll();
+    installPoll = setTimeout(() => {
+      installPoll = null;
+      void pollInstallResult(install);
+    }, installPollMs);
+    if (installPoll && typeof installPoll.unref === "function") installPoll.unref();
+  }
+
+  async function pollInstallResult(install) {
+    if (state.install !== install || install.stage !== "accepted" || install.polling) return;
+    if (state.pageId !== install.pageId || installResultTerminal(install.result)) return;
+    install.polling = true;
+    try {
+      await refresh(install.pageId);
+    } finally {
+      install.polling = false;
+    }
+  }
+
+  // syncInstallResult is called after every page refresh so the accepted
+  // install always reads the application's phase and conditions, including
+  // refreshes driven by the event stream.
+  function syncInstallResult() {
+    const install = state.install;
+    if (!install || install.stage !== "accepted" || install.pageId !== state.pageId) return;
+    if (state.error) {
+      install.result = { ...(install.result || {}), failure: state.error, checkedAt: new Date().toISOString() };
+      clearInstallPoll();
+      render();
+      return;
+    }
+    if (!install.target) return;
+    const row = findInstalledRow(state.page, install.target.namespace, install.target.name);
+    install.result = { row: row || null, failure: null, checkedAt: new Date().toISOString() };
+    if (installResultTerminal(install.result)) clearInstallPoll();
+    render();
+    if (!installResultTerminal(install.result) && state.install === install) scheduleInstallPoll(install);
+  }
+
+  async function retryInstallRead(key) {
+    const install = state.install;
+    if (!install || install.key !== key || install.stage !== "accepted") return undefined;
+    if (state.pageId !== install.pageId) return undefined;
+    clearInstallPoll();
+    install.result = { ...(install.result || {}), failure: null };
+    render();
+    await refresh(install.pageId);
+    return undefined;
+  }
+
   // readChanges reads one instance's history from the row that offered the
   // entry (APPSTORE-C-84). The row's own namespace and name address the read,
   // so a row the session may only read still reaches it; the page's links and
@@ -1925,6 +2437,18 @@ export function createApp({
     }
     if (preflightResultRetry) return retryPreflightResult(preflightResultRetry.getAttribute("data-preflight-result-retry") || "");
     if (preflightRetry) return retryPreflight(preflightRetry.getAttribute("data-preflight-retry") || "");
+    const installConfirm = closest(event.target, "data-install-confirm");
+    if (installConfirm) return confirmInstall(installConfirm.getAttribute("data-install-confirm") || "");
+    const installEdit = closest(event.target, "data-install-edit");
+    if (installEdit) return editInstall(installEdit.getAttribute("data-install-edit") || "");
+    const installCancel = closest(event.target, "data-install-cancel");
+    if (installCancel) return cancelInstall(installCancel.getAttribute("data-install-cancel") || "");
+    const installClose = closest(event.target, "data-install-close");
+    if (installClose) return closeInstall(installClose.getAttribute("data-install-close") || "");
+    const installRetryPreflight = closest(event.target, "data-install-retry-preflight");
+    if (installRetryPreflight) return retryPreflightInstall(installRetryPreflight.getAttribute("data-install-retry-preflight") || "");
+    const installRetryRead = closest(event.target, "data-install-retry-read");
+    if (installRetryRead) return retryInstallRead(installRetryRead.getAttribute("data-install-retry-read") || "");
     const action = closest(event.target, "data-action-id");
     if (action) {
       return submitAction(action.getAttribute("data-action-id"), {
@@ -2046,9 +2570,51 @@ export function createApp({
     }
   }
 
+  // updateInstallDraft keeps typed catalogue values across unrelated page
+  // refreshes without re-rendering the form the user is editing.
+  function updateInstallDraft(event) {
+    const target = event && event.target ? event.target : null;
+    if (!target || typeof target.getAttribute !== "function" || typeof target.closest !== "function") return false;
+    const form = target.closest("[data-install-form]");
+    if (!form) return false;
+    const page = state.page;
+    if (!page) return false;
+    const key = form.getAttribute("data-install-form") || "";
+    const found = findCatalogueEntry(page, key);
+    if (!found) return false;
+    let install = state.install;
+    if (!install || install.pageId !== page.id || install.key !== key || install.stage !== "form") {
+      install = newFormInstall(page, key, found.entry);
+      state.install = install;
+    }
+    const meta = target.getAttribute("data-install-meta");
+    if (meta === "name") {
+      install.draft.name = String(target.value ?? "");
+      delete install.errors.$name;
+      return true;
+    }
+    if (meta === "namespace") {
+      install.draft.namespace = String(target.value ?? "");
+      delete install.errors.$namespace;
+      return true;
+    }
+    const field = target.getAttribute("data-install-field");
+    if (!field) return false;
+    const isSwitch = target.getAttribute("data-install-control") === "switch" || target.type === "checkbox";
+    install.draft.fields[field] = isSwitch ? Boolean(target.checked) : String(target.value ?? "");
+    delete install.errors[field];
+    return true;
+  }
+
+  function handleInput(event) {
+    updateInstallDraft(event);
+    return undefined;
+  }
+
   // handleChange maps one select to its command: moving a window into another
   // workspace is the only choice the desktop offers as a list (DASH-C-74).
   function handleChange(event) {
+    if (updateInstallDraft(event)) return undefined;
     const control = closest(event.target, "data-window-workspace");
     if (!control) return undefined;
     const workspace = event.target && typeof event.target.value === "string" ? event.target.value : "";
@@ -2113,7 +2679,10 @@ export function createApp({
     }
     if (!invalidated && sessionEpoch !== epoch) return;
     render();
-    if (!invalidated && sync) await syncPreflightResult();
+    if (!invalidated && sync) {
+      syncInstallResult();
+      await syncPreflightResult();
+    }
   }
 
   // markNotificationsStale keeps the last observation and says why it may be
@@ -2138,11 +2707,21 @@ export function createApp({
     start,
     navigate,
     login,
+    changePassword,
     logout,
+    preflightInstall,
+    submitInstallForm,
+    confirmInstall,
+    editInstall,
+    cancelInstall,
+    closeInstall,
+    retryPreflightInstall,
+    retryInstallRead,
     submitAction,
     retry,
     handleClick,
     handleChange,
+    handleInput,
     handleContextMenu,
     launch,
     closeWindow,
@@ -2190,6 +2769,17 @@ export function fillPath(path, { name = "", namespace = "" } = {}) {
     });
   }
   return filled;
+}
+
+// installPath fills an install entry's placeholders and carries the target
+// namespace as the query parameter the resource collection route reads.
+function installPath(template, { name = "", namespace = "" } = {}) {
+  let path = String(template || "");
+  if (path.includes("{")) path = fillPath(path, { name, namespace });
+  if (!path.includes("namespace=")) {
+    path += `${path.includes("?") ? "&" : "?"}namespace=${encodeURIComponent(namespace)}`;
+  }
+  return path;
 }
 
 // panelEntry resolves the button that opened a panel from the node the click
