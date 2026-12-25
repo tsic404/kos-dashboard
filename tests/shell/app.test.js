@@ -5,6 +5,7 @@ import { createApi } from "../../pkg/bff/assets/shell/api.js";
 import { changesPath, createApp } from "../../pkg/bff/assets/shell/app.js";
 import {
   appCenterPage,
+  catalogueEntry,
   desktopPage,
   installedActions,
   installedPage,
@@ -119,12 +120,12 @@ async function waitForHtml(root, predicate, label) {
   assert.fail(`timed out waiting for ${label}`);
 }
 
-function startShell({ routes, storage = memoryStorage(), preflightPollMs = 2000 }) {
+function startShell({ routes, storage = memoryStorage(), preflightPollMs = 2000, installPollMs = 2000 }) {
   const { fetch, calls } = fakeFetch(routes);
   const api = createApi({ fetch, document: { cookie: "kos_bff_csrf=csrf-token" } });
   const root = { innerHTML: "" };
   const { EventSource, sources } = fakeEventSource();
-  const app = createApp({ api, root, storage, EventSource, preflightPollMs });
+  const app = createApp({ api, root, storage, EventSource, preflightPollMs, installPollMs });
   return { app, root, calls, sources };
 }
 
@@ -1505,4 +1506,501 @@ test("预检迟到响应__取消或另开预检后不覆盖当前结果", async 
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(root.innerHTML.includes('data-preflight-plan="uninstall"'), "迟到响应覆盖了当前预检");
   assert.ok(!root.innerHTML.includes("目标版本：0.9.0"), "旧回滚响应显示在当前结果上");
+});
+
+test("首次 Owner 登录必须改密__改密前不读取页面、应用或事件流", async () => {
+  const routes = {
+    ...routesFor(),
+    "GET /api/v1/auth/session": () =>
+      reply(200, { username: "owner", role: "Owner", mustChangePassword: true }),
+  };
+  const { app, root, calls, sources } = startShell({ routes });
+  await app.start("app-center");
+  assert.match(root.innerHTML, /data-form="change-password"/);
+  assert.ok(root.innerHTML.includes("首次登录必须修改口令"));
+  assert.ok(!root.innerHTML.includes("data-desktop"), "改密前进入了桌面");
+  assert.deepEqual(calls.map((call) => call.path), ["/api/v1/auth/session"]);
+  assert.equal(sources.length, 0, "改密前订阅了事件流");
+});
+
+test("一次性口令登录后停在改密门禁__不读取桌面与页面", async () => {
+  const routes = {
+    ...routesFor(),
+    "GET /api/v1/auth/session": () =>
+      reply(401, { error: { code: "unauthenticated", message: "请先登录", stage: "authorize" } }),
+    "POST /api/v1/auth/login": () =>
+      reply(200, { username: "owner", role: "Owner", mustChangePassword: true }),
+  };
+  const { app, root, calls, sources } = startShell({ routes });
+  await app.start();
+  assert.match(root.innerHTML, /data-form="login"/);
+  await app.login("owner", "one-time");
+  assert.match(root.innerHTML, /data-form="change-password"/);
+  assert.ok(!root.innerHTML.includes("data-desktop"));
+  assert.ok(!calls.some((call) => call.path.startsWith("/api/v1/pages")), "改密前读取了页面投影");
+  assert.ok(!calls.some((call) => call.path === "/api/v1/desktop"), "改密前读取了桌面");
+  assert.equal(sources.length, 0, "改密前订阅了事件流");
+});
+
+test("首次改密提交__校验错误就地提示且成功重读会话后才进入桌面", async () => {
+  let mustChange = true;
+  let refuseCurrent = false;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/auth/session": () =>
+      reply(200, { username: "owner", role: "Owner", mustChangePassword: mustChange }),
+    "PUT /api/v1/auth/password": () =>
+      refuseCurrent
+        ? reply(400, { error: { code: "invalid_field", message: "当前口令不正确", stage: "validate" } })
+        : reply(204),
+    "GET /api/v1/pages/app-center": () => reply(200, appCenterPage()),
+  };
+  const { app, root, calls, sources } = startShell({ routes });
+  await app.start("app-center");
+  assert.match(root.innerHTML, /data-form="change-password"/);
+
+  await app.changePassword("", "new-pass", "new-pass");
+  assert.ok(root.innerHTML.includes("请输入当前口令"));
+  await app.changePassword("old-pass", "new-pass", "different");
+  assert.ok(root.innerHTML.includes("两次输入的新口令不一致"));
+  assert.equal(calls.filter((call) => call.method === "PUT").length, 0, "本地校验失败仍提交了改密");
+
+  refuseCurrent = true;
+  await app.changePassword("wrong-pass", "new-pass", "new-pass");
+  assert.ok(root.innerHTML.includes("当前口令不正确"));
+  assert.ok(!calls.some((call) => call.path === "/api/v1/pages/app-center"), "改密被拒仍进入桌面");
+  assert.equal(app.state.passwordPending, false);
+  refuseCurrent = false;
+
+  // The control plane still answers mustChangePassword while it has not
+  // cleared the flag, so the shell keeps the gate and explains why.
+  await app.changePassword("old-pass", "new-pass", "new-pass");
+  assert.ok(root.innerHTML.includes("口令修改尚未生效，请重试"));
+  assert.match(root.innerHTML, /data-form="change-password"/);
+  assert.ok(!calls.some((call) => call.path === "/api/v1/pages/app-center"), "会话仍要求改密时打开了桌面");
+
+  mustChange = false;
+  await app.changePassword("old-pass", "new-pass", "new-pass");
+  assert.match(root.innerHTML, /data-page="app-center"/);
+  const puts = calls.filter((call) => call.method === "PUT" && call.path === "/api/v1/auth/password");
+  assert.equal(puts.length, 3);
+  assert.equal(puts.at(-1).headers["X-CSRF-Token"], "csrf-token");
+  assert.deepEqual(JSON.parse(puts.at(-1).body), { currentPassword: "old-pass", newPassword: "new-pass" });
+  assert.equal(sources.length, 1, "改密成功后没有打开事件流");
+  assert.ok(calls.some((call) => call.path === "/api/v1/pages/app-center"));
+});
+
+for (const scenario of [
+  {
+    label: "503",
+    reread: () =>
+      reply(503, {
+        error: { code: "unavailable", message: "控制面暂不可用，无法确认会话", stage: "read", retryable: true },
+      }),
+    code: "unavailable",
+    message: "控制面暂不可用，无法确认会话",
+  },
+  {
+    label: "网络错误",
+    reread: () => Promise.reject(new Error("网络不可达")),
+    code: "internal",
+    message: "网络不可达",
+  },
+  {
+    label: "响应未确认门禁已解除",
+    reread: () => reply(200, { username: "owner", role: "Owner" }),
+    code: "invalid_field",
+    message: "口令修改尚未生效，请重试",
+  },
+]) {
+  test(`首次改密后会话复读${scenario.label}__保持改密门禁且不读取页面或订阅事件流`, async () => {
+    let sessionReads = 0;
+    const routes = {
+      ...routesFor({ pages: appCenterRegistry }),
+      "GET /api/v1/auth/session": () => {
+        sessionReads += 1;
+        return sessionReads === 1
+          ? reply(200, { username: "owner", role: "Owner", mustChangePassword: true })
+          : scenario.reread();
+      },
+      "PUT /api/v1/auth/password": () => reply(204),
+      "GET /api/v1/pages/app-center": () => reply(200, appCenterPage()),
+    };
+    const { app, root, calls, sources } = startShell({ routes });
+    await app.start("app-center");
+    assert.match(root.innerHTML, /data-form="change-password"/);
+
+    await app.changePassword("old-pass", "new-pass", "new-pass");
+
+    assert.equal(sessionReads, 2, "改密成功后没有重读会话");
+    assert.match(root.innerHTML, /data-form="change-password"/, "会话门禁无法确认时离开了改密界面");
+    assert.match(root.innerHTML, new RegExp(`data-code="${scenario.code}"`));
+    assert.ok(root.innerHTML.includes(scenario.message));
+    assert.ok(!root.innerHTML.includes("data-desktop"), "会话门禁无法确认时进入了桌面");
+    assert.deepEqual(
+      calls.map((call) => `${call.method} ${call.path}`),
+      ["GET /api/v1/auth/session", "PUT /api/v1/auth/password", "GET /api/v1/auth/session"],
+      "会话复读失败后仍发出了其他请求",
+    );
+    assert.equal(sources.length, 0, "会话门禁无法确认时订阅了事件流");
+    assert.equal(app.state.passwordPending, false);
+    assert.equal(app.state.session.mustChangePassword, true, "会话门禁被乐观清除了");
+  });
+}
+
+function installForm(key, { name = "demo", namespace = "apps", fields = {} } = {}) {
+  const metaElement = (meta, value) => ({
+    type: "text",
+    value,
+    getAttribute: (attribute) => (attribute === "data-install-meta" ? meta : null),
+  });
+  const fieldElement = (field, value) => {
+    const isSwitch = typeof value === "boolean";
+    return {
+      type: isSwitch ? "checkbox" : "text",
+      value: isSwitch ? "on" : String(value),
+      checked: isSwitch ? value : false,
+      getAttribute: (attribute) => {
+        if (attribute === "data-install-field") return field;
+        if (attribute === "data-install-control") return isSwitch ? "switch" : "text";
+        return null;
+      },
+    };
+  };
+  return {
+    elements: [
+      metaElement("name", name),
+      metaElement("namespace", namespace),
+      ...Object.entries(fields).map(([field, value]) => fieldElement(field, value)),
+    ],
+    getAttribute: (attribute) => (attribute === "data-install-form" ? key : null),
+  };
+}
+
+function installRow(phase, health, conditions = [], name = "demo") {
+  const row = instanceRow({ name, namespace: "apps", writable: false, links: false });
+  row.value.phase = phase;
+  row.value.health = health;
+  row.value.currentVersion = "1.10.0";
+  row.value.conditions = conditions;
+  return row;
+}
+
+test("安装向导__生成表单、预检计划、确认提交并读回进度与就绪结果", async () => {
+  const key = "kos-appstore::whoami";
+  const secret = "install-secret";
+  const secretField = {
+    name: "apiToken",
+    description: "安装口令",
+    type: "string",
+    control: "text",
+    required: true,
+    sensitive: true,
+    default: "must-not-be-used",
+  };
+  const entry = catalogueEntry({
+    permissions: ["notifications"],
+    dependencies: [{ name: "postgres", version: ">= 15" }],
+    config: [...catalogueEntry().config, secretField],
+  });
+  let currentPage = appCenterPage({ entries: [entry], installedRows: [] });
+  let planRequests = 0;
+  let confirmRequests = 0;
+  const installingRow = installRow("Installing", "Progressing", [
+    { type: "Ready", status: "False", reason: "PodsReady", message: "等待副本就绪" },
+  ]);
+  const readyRow = installRow("Ready", "Healthy", [
+    { type: "Ready", status: "True", reason: "Ready" },
+  ]);
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/plan-requests": () => {
+      planRequests += 1;
+      return reply(200, {
+        plan: {
+          summary: `创建 demo 并写入参数（含 ${secret}）`,
+          create: [objectRef("Deployment", "apps", "demo")],
+          warnings: [{ code: "volumes-kept", message: "安装不创建卷" }],
+        },
+        refusal: null,
+      });
+    },
+    "POST /api/v1/resources/Application?namespace=apps": () => {
+      confirmRequests += 1;
+      currentPage = appCenterPage({ entries: [entry], installedRows: [installingRow] });
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "demo") });
+    },
+  };
+  const { app, root, calls } = startShell({ routes, installPollMs: 20 });
+  await app.start("app-center");
+  assert.match(root.innerHTML, /data-catalogue-entry="kos-appstore::whoami"/);
+  assert.match(root.innerHTML, /data-install-form="kos-appstore::whoami"/);
+  assert.match(root.innerHTML, /data-install-control="switch"/);
+  assert.ok(root.innerHTML.includes('type="password"'));
+  assert.ok(!root.innerHTML.includes("must-not-be-used"), "敏感字段默认值进入表单");
+
+  await app.submitInstallForm(installForm(key, {
+    fields: { replicas: "9", image: "custom/image", verbose: true, apiToken: secret },
+  }));
+  assert.equal(planRequests, 0, "校验失败仍发送预检");
+  assert.match(root.innerHTML, /data-install-error="replicas"[^>]*>请修正：取值超出允许范围（1–3）/);
+  assert.ok(root.innerHTML.includes('value="9"'));
+  assert.ok(root.innerHTML.includes('value="custom/image"'));
+  assert.ok(!root.innerHTML.includes(secret), "校验失败回显了敏感输入");
+
+  await app.submitInstallForm(installForm(key, {
+    fields: { replicas: "2", image: "custom/image", verbose: true, apiToken: secret },
+  }));
+  assert.equal(planRequests, 1);
+  const planCall = calls.filter((call) => call.path === "/api/v1/plan-requests").at(-1);
+  assert.equal(planCall.method, "POST");
+  assert.equal(planCall.headers["X-CSRF-Token"], "csrf-token");
+  assert.deepEqual(JSON.parse(planCall.body), {
+    objects: [{
+      apiVersion: "kos.tsic.top/v1beta1",
+      kind: "Application",
+      metadata: { name: "demo", namespace: "apps", labels: { "managed-by": "kosd" } },
+      spec: {
+        definitionRef: "whoami",
+        namespace: "apps",
+        config: { replicas: 2, image: "custom/image", verbose: true, apiToken: secret },
+      },
+    }],
+  });
+  assert.match(root.innerHTML, /data-install-stage="plan"/);
+  assert.match(root.innerHTML, /data-install-state="passed"/);
+  assert.match(root.innerHTML, /data-install-target-namespace="apps"/);
+  assert.ok(root.innerHTML.includes("apps/demo · owner"));
+  assert.ok(root.innerHTML.includes("2（整数）"));
+  assert.ok(root.innerHTML.includes("custom/image（文本）"));
+  assert.ok(root.innerHTML.includes("是（布尔）"));
+  assert.ok(root.innerHTML.includes("已设置（不回显）"));
+  assert.ok(root.innerHTML.includes("notifications"));
+  assert.ok(root.innerHTML.includes("postgres &gt;= 15"));
+  assert.ok(root.innerHTML.includes("安装不创建卷"));
+  assert.ok(root.innerHTML.includes("Deployment"));
+  assert.ok(root.innerHTML.includes("***"), "计划摘要未对敏感值脱敏");
+  assert.ok(!root.innerHTML.includes(secret), "计划或确认页回显了敏感值");
+  assert.ok(root.innerHTML.includes('data-install-confirm="kos-appstore::whoami"'));
+
+  const beforeConfirm = calls.length;
+  await app.handleClick({ target: elementWith({ "data-install-confirm": key }) });
+  assert.equal(confirmRequests, 1);
+  const confirmCall = calls.slice(beforeConfirm).find((call) => call.path === "/api/v1/resources/Application?namespace=apps");
+  assert.ok(confirmCall, "确认没有提交到安装入口");
+  assert.equal(confirmCall.method, "POST");
+  assert.equal(confirmCall.headers["X-CSRF-Token"], "csrf-token");
+  assert.deepEqual(JSON.parse(confirmCall.body).spec.config, {
+    replicas: 2,
+    image: "custom/image",
+    verbose: true,
+    apiToken: secret,
+  });
+  assert.ok(calls.slice(beforeConfirm).some((call) => call.method === "GET" && call.path === "/api/v1/pages/app-center"));
+  assert.match(root.innerHTML, /data-install-accepted="true"/);
+  assert.ok(root.innerHTML.includes("受理不等于成功"));
+  assert.match(root.innerHTML, /data-install-result="pending"/);
+  assert.match(root.innerHTML, /data-install-phase="Installing"/);
+  assert.ok(root.innerHTML.includes("等待副本就绪"));
+  assert.ok(root.innerHTML.includes("尚未读到就绪结果"));
+  assert.ok(!root.innerHTML.includes("安装完成：已就绪"), "受理被当成安装成功");
+  assert.ok(root.innerHTML.includes('data-install-retry-read="kos-appstore::whoami"'));
+  assert.ok(!root.innerHTML.includes(secret), "受理后页面仍带有敏感值");
+  assert.equal(app.state.install.manifest, null);
+  assert.equal(app.state.install.typedConfig, null);
+  assert.ok(!("apiToken" in app.state.install.draft.fields));
+
+  currentPage = appCenterPage({ entries: [entry], installedRows: [readyRow] });
+  await waitForHtml(root, (html) => html.includes('data-install-result="ready"'), "安装就绪终态");
+  assert.match(root.innerHTML, /data-install-result="ready"/);
+  assert.ok(root.innerHTML.includes("安装完成：已就绪"));
+  assert.ok(root.innerHTML.includes("1.10.0"));
+  assert.ok(!root.innerHTML.includes(secret));
+});
+
+test("安装预检被拒或读取失败__显示原因且无确认入口，可重试或返回修改", async () => {
+  const key = "kos-appstore::whoami";
+  const entry = catalogueEntry();
+  let planCalls = 0;
+  let failPreflight = false;
+  let refuse = true;
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () =>
+      reply(200, appCenterPage({ entries: [entry], installedRows: [] })),
+    "POST /api/v1/plan-requests": () => {
+      planCalls += 1;
+      if (failPreflight) {
+        return reply(503, { error: { code: "unavailable", message: "计划服务暂不可用", stage: "read" } });
+      }
+      if (refuse) {
+        return reply(200, {
+          plan: null,
+          refusal: { code: "capabilityUnavailable", message: "缺少运行依赖 compute.gpu" },
+        });
+      }
+      return reply(200, {
+        plan: { create: [objectRef("Deployment", "apps", "demo")] },
+        refusal: null,
+      });
+    },
+  };
+  const { app, root, calls } = startShell({ routes });
+  await app.start("app-center");
+  const draft = { name: "demo", namespace: "apps", fields: { replicas: "2", image: "custom/image", verbose: false } };
+  await app.preflightInstall(key, draft);
+  assert.match(root.innerHTML, /data-install-refusal="capabilityUnavailable"/);
+  assert.ok(root.innerHTML.includes("缺少运行依赖 compute.gpu"));
+  assert.ok(!root.innerHTML.includes("data-install-confirm="), "预检被拒仍提供确认");
+
+  const beforeConfirm = calls.length;
+  await app.confirmInstall(key);
+  assert.equal(calls.length, beforeConfirm, "预检被拒仍发送写请求");
+  assert.match(root.innerHTML, /data-form-failure="install-confirm"/);
+
+  await app.editInstall(key);
+  assert.match(root.innerHTML, /data-install-form="kos-appstore::whoami"/);
+  assert.ok(root.innerHTML.includes('value="custom/image"'));
+  assert.ok(root.innerHTML.includes('value="2"'));
+
+  failPreflight = true;
+  refuse = false;
+  await app.preflightInstall(key, draft);
+  assert.equal(planCalls, 2);
+  assert.match(root.innerHTML, /data-install-stage="preflight-failed"/);
+  assert.ok(root.innerHTML.includes("计划服务暂不可用"));
+  assert.ok(root.innerHTML.includes('data-install-retry-preflight="kos-appstore::whoami"'));
+  assert.ok(!root.innerHTML.includes("data-install-confirm="));
+
+  failPreflight = false;
+  await app.retryPreflightInstall(key);
+  assert.equal(planCalls, 3);
+  assert.match(root.innerHTML, /data-install-stage="plan"/);
+  assert.ok(root.innerHTML.includes('data-install-confirm="kos-appstore::whoami"'));
+
+  await app.cancelInstall(key);
+  assert.ok(!root.innerHTML.includes("data-install-plan"));
+  assert.match(root.innerHTML, /data-install-form="kos-appstore::whoami"/);
+});
+
+test("安装确认被拒__就地显示原因并保留计划，重试后读回失败结果与条件", async () => {
+  const key = "kos-appstore::whoami";
+  const entry = catalogueEntry();
+  let deny = true;
+  let currentPage = appCenterPage({ entries: [entry], installedRows: [] });
+  const failedRow = installRow("Failed", "Degraded", [
+    { type: "Sync", status: "True", reason: "ImagePullBackOff", message: "镜像拉取失败：请检查镜像地址与仓库凭据" },
+  ]);
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => reply(200, currentPage),
+    "POST /api/v1/plan-requests": () =>
+      reply(200, { plan: { create: [objectRef("Deployment", "apps", "demo")] }, refusal: null }),
+    "POST /api/v1/resources/Application?namespace=apps": () => {
+      if (deny) {
+        return reply(403, { error: { code: "permission_denied", message: "当前会话无权安装该应用", stage: "authorize" } });
+      }
+      currentPage = appCenterPage({ entries: [entry], installedRows: [failedRow] });
+      return reply(202, { accepted: true, ref: objectRef("Application", "apps", "demo") });
+    },
+  };
+  const { app, root, calls } = startShell({ routes, installPollMs: 20 });
+  await app.start("app-center");
+  await app.preflightInstall(key, { name: "demo", namespace: "apps", fields: { replicas: "2", image: "custom/image", verbose: false } });
+
+  const beforeDenied = calls.length;
+  await app.handleClick({ target: elementWith({ "data-install-confirm": key }) });
+  assert.match(root.innerHTML, /data-form-failure="install-confirm" data-code="permission_denied"/);
+  assert.ok(root.innerHTML.includes("当前会话无权安装该应用"));
+  assert.ok(!calls.slice(beforeDenied).some((call) => call.method === "GET" && call.path === "/api/v1/pages/app-center"), "被拒的确认仍重读页面");
+  assert.ok(root.innerHTML.includes('data-install-confirm="kos-appstore::whoami"'), "确认被拒后未保留确认入口");
+  assert.ok(root.innerHTML.includes('data-install-plan="true"'), "确认被拒后丢失预检计划");
+
+  deny = false;
+  const beforeAccepted = calls.length;
+  await app.handleClick({ target: elementWith({ "data-install-confirm": key }) });
+  assert.ok(calls.slice(beforeAccepted).some((call) => call.method === "GET" && call.path === "/api/v1/pages/app-center"));
+  assert.match(root.innerHTML, /data-install-result="failed"/);
+  assert.match(root.innerHTML, /data-install-phase="Failed"/);
+  assert.ok(root.innerHTML.includes("安装失败"));
+  assert.ok(root.innerHTML.includes("镜像拉取失败：请检查镜像地址与仓库凭据"));
+  assert.ok(root.innerHTML.includes('data-condition-type="Sync"'));
+  assert.ok(!root.innerHTML.includes('data-install-retry-read="kos-appstore::whoami"'), "失败终态仍提供进度轮询");
+});
+
+test("安装结果读取失败__显示可操作原因并可从重试读回就绪", async () => {
+  const key = "kos-appstore::whoami";
+  const entry = catalogueEntry();
+  let pageReads = 0;
+  let failRead = true;
+  const initialPage = appCenterPage({ entries: [entry], installedRows: [] });
+  const readyPage = appCenterPage({
+    entries: [entry],
+    installedRows: [installRow("Ready", "Healthy")],
+  });
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () => {
+      pageReads += 1;
+      if (pageReads === 1) return reply(200, initialPage);
+      if (failRead) return reply(503, { error: { code: "unavailable", message: "页面读取暂不可用", stage: "read" } });
+      return reply(200, readyPage);
+    },
+    "POST /api/v1/plan-requests": () => reply(200, { plan: {}, refusal: null }),
+    "POST /api/v1/resources/Application?namespace=apps": () =>
+      reply(202, { accepted: true, ref: objectRef("Application", "apps", "demo") }),
+  };
+  const { app, root, calls } = startShell({ routes, installPollMs: 20 });
+  await app.start("app-center");
+  await app.preflightInstall(key, { name: "demo", namespace: "apps", fields: { replicas: "2", image: "custom/image", verbose: false } });
+  await app.handleClick({ target: elementWith({ "data-install-confirm": key }) });
+  assert.match(root.innerHTML, /data-install-result="read-failed"/);
+  assert.match(root.innerHTML, /data-code="unavailable"/);
+  assert.ok(root.innerHTML.includes("页面读取暂不可用"));
+  assert.ok(root.innerHTML.includes('data-install-retry-read="kos-appstore::whoami"'));
+  assert.ok(!root.innerHTML.includes("安装完成：已就绪"));
+
+  failRead = false;
+  const beforeRetry = calls.length;
+  await app.handleClick({ target: elementWith({ "data-install-retry-read": key }) });
+  assert.equal(
+    calls.slice(beforeRetry).filter((call) => call.method === "GET" && call.path === "/api/v1/pages/app-center").length,
+    1,
+    "重试没有重新读取一次页面",
+  );
+  assert.match(root.innerHTML, /data-install-result="ready"/);
+  assert.ok(root.innerHTML.includes("安装完成：已就绪"));
+});
+
+test("安装表单输入__刷新后保留尚未提交的非敏感输入", async () => {
+  const key = "kos-appstore::whoami";
+  const entry = catalogueEntry();
+  const routes = {
+    ...routesFor({ pages: appCenterRegistry }),
+    "GET /api/v1/pages/app-center": () =>
+      reply(200, appCenterPage({ entries: [entry], installedRows: [] })),
+  };
+  const { app, root, sources } = startShell({ routes });
+  await app.start("app-center");
+  const target = (field, value) => ({
+    value,
+    checked: false,
+    type: "text",
+    closest: (selector) =>
+      selector === "[data-install-form]"
+        ? { getAttribute: (attribute) => (attribute === "data-install-form" ? key : null) }
+        : null,
+    getAttribute: (attribute) => {
+      if (attribute === "data-install-field") return field;
+      if (attribute === "data-install-control") return "text";
+      return null;
+    },
+  });
+  app.handleInput({ target: target("image", "custom/image") });
+  app.handleInput({ target: target("replicas", "2") });
+  sources[0].emit("events", { observedAt: "2026-12-16T19:20:00Z", window: "1h", events: [] });
+  await waitForHtml(root, (html) => html.includes('value="custom/image"'), "刷新后的表单值");
+  assert.ok(root.innerHTML.includes('value="2"'));
+  assert.deepEqual(app.state.install.draft.fields, { image: "custom/image", replicas: "2" });
 });

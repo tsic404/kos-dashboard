@@ -68,6 +68,8 @@ export function createApi({ fetch: doFetch, document }) {
     write: (method, path, body, headers) => request(method, path, body, headers),
     session: () => request("GET", "/api/v1/auth/session"),
     login: (username, password) => request("POST", "/api/v1/auth/login", { username, password }),
+    changePassword: (currentPassword, newPassword) =>
+      request("PUT", "/api/v1/auth/password", { currentPassword, newPassword }),
     logout: () => request("POST", "/api/v1/auth/logout"),
   };
 }

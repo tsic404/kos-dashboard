@@ -8,6 +8,21 @@ import { renderDock } from "./dock.js";
 import { renderLauncher } from "./launcher.js";
 import { renderTaskbar } from "./windowbar.js";
 import { DESKTOP_PAGE_ID, pagesOf } from "./registry.js";
+import {
+  APP_CENTER_PAGE_ID,
+  DEFAULT_TARGET_NAMESPACE,
+  REASON_NO_INSTALL_ENTRY,
+  catalogueEntryKey,
+  catalogueStatus,
+  configStructure,
+  fieldHelp,
+  fieldLabel,
+  fieldTypeLabel,
+  formatInstallValue,
+  isCatalogueRecord,
+  isDesktopRecord,
+  truthyValue,
+} from "./install.js";
 
 const SOURCE_LABELS = {
   object: "对象源",
@@ -28,13 +43,15 @@ const VISIBILITY_LABELS = { everyone: "所有人", owner: "仅所有者" };
 const EMPTY = "暂无数据";
 // The app-center page names its own empty states (APPSTORE-C-84); the generic
 // page empty would make discovery and program management indistinguishable.
-const APP_CENTER_PAGE_ID = "app-center";
 const EMPTY_INSTALLED = "暂无已安装程序";
 const EMPTY_DISCOVERY = "暂无可见目录条目";
 const MAX_VALUE_COLUMNS = 6;
 // NESTED_DEPTH bounds how deep a cell expands nested records; beyond it the
 // value is shown as its JSON form rather than an unreadable chain of lists.
 const NESTED_DEPTH = 3;
+// INSTALL_STEPS are the three steps every install view marks current
+// (APPSTORE-C-82, APPSTORE-C-83).
+const INSTALL_STEPS = ["配置参数", "核对计划", "读取结果"];
 
 // sourceLabel names one of the seven source types (KOSD-C-53).
 export function sourceLabel(source) {
@@ -54,16 +71,19 @@ export function roleAllows(sessionRole, requiredRole) {
 // declared, the session's role, whether the page is read-only, the action being
 // submitted right now, the row whose history is being read and the row whose
 // preflight is open.
-function accessOf(page, session, pending = "", changes = null, preflight = null) {
+function accessOf(page, session, pending = "", changes = null, preflight = null, install = null) {
   return {
     pageId: page && page.id ? page.id : "",
     actions: Array.isArray(page.actions) ? page.actions : [],
     role: session && session.role ? session.role : "",
+    username: session && session.username ? session.username : "",
     readOnly: Boolean(page && page.readOnly),
+    readOnlyReason: page && page.readOnlyReason ? page.readOnlyReason : "",
     pending: pending || "",
     busy: Boolean(pending),
     changes: changes || null,
     preflight: preflight || null,
+    install: install || null,
   };
 }
 
@@ -127,6 +147,34 @@ export function renderLogin({ error } = {}) {
   <label>口令<input name="password" type="password" autocomplete="current-password" required></label>
   <button type="submit">登录</button>
 </form>`;
+}
+
+// renderPasswordChange is the first-login gate KOSD-C-63 requires:
+// the one-time password cannot reach the desktop until it is replaced.
+export function renderPasswordChange({ username = "", error = null, pending = false } = {}) {
+  return `
+<form class="login password-change" data-form="change-password">
+  <h1>首次登录必须修改口令</h1>
+  <p class="hint">账号 <strong>${escapeHtml(username)}</strong> 仍在使用一次性口令。修改后才能进入桌面。</p>
+  ${error ? renderFormFailure(error, "password-change") : ""}
+  <label>当前口令<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+  <label>新口令<input name="newPassword" type="password" autocomplete="new-password" required></label>
+  <label>确认新口令<input name="confirmPassword" type="password" autocomplete="new-password" required></label>
+  <button type="submit"${pending ? ' disabled data-pending="true"' : ""}>${pending ? "正在提交…" : "修改口令并进入桌面"}</button>
+  <button type="button" data-action="logout">退出登录</button>
+</form>`;
+}
+
+// renderFormFailure shows a control-plane refusal inside a form without the
+// page-level retry control, so a refusal keeps the user's focus and inputs.
+function renderFormFailure(failure, kind = "form") {
+  const code = failure && failure.code ? failure.code : "internal";
+  const message = failure && failure.message ? failure.message : "请求失败";
+  const stage = failure && failure.stage ? ` · ${escapeHtml(failure.stage)}` : "";
+  return `<section class="failure" data-form-failure="${escapeHtml(kind)}" data-code="${escapeHtml(code)}">
+  <p class="message">${escapeHtml(message)}</p>
+  <p class="detail">${escapeHtml(code)}${stage}</p>
+</section>`;
 }
 
 // renderShell is the desktop: the wallpaper and shortcuts, the start menu, the
@@ -261,7 +309,7 @@ function renderPageSurface(state, pages) {
   const isListed = pages.some((entry) => entry.id === pageId);
   const pendingKey = state.pending && state.pending.pageId === pageId ? state.pending.key : "";
   let body = "";
-  if (page) body = renderPage(page, session, pendingKey, state.changes, state.preflight);
+  if (page) body = renderPage(page, session, pendingKey, state.changes, state.preflight, state.install);
   else if (!error) body = isListed ? `<p class="loading" data-state="loading">正在读取页面…</p>` : renderNoPages();
   const content =
     (state.answer ? renderActionAnswer(state.answer) : "") + (error ? renderFailure(error) : "") + body;
@@ -390,8 +438,8 @@ function renderNoPages() {
 // renderPage renders one page: its declared items with their sources, its
 // read-only notice and the banner the shell shows above it. Only actions the
 // session role may submit get an entry (KOSD-C-59).
-export function renderPage(page, session, pending = "", changes = null, preflight = null) {
-  const access = accessOf(page, session, pending, changes, preflight);
+export function renderPage(page, session, pending = "", changes = null, preflight = null, install = null) {
+  const access = accessOf(page, session, pending, changes, preflight, install);
   const items = (page.items || []).map((item) => renderItem(item, access)).join("");
   const sources = Array.isArray(page.sources) ? page.sources : [];
   const declared = [
@@ -456,9 +504,10 @@ function itemReason(item, access) {
   if (item.rowWise && rows.length === 0) {
     return emptyStateText(item, access, REASON_NO_WRITABLE_ROW);
   }
-  // The entries renderer states its own empty state so the item reason below
-  // the value never repeats it.
-  if (item.id === "entries" && Array.isArray(item.value) && item.value.length === 0) return "";
+  // The catalogue renderer states its own empty state and install denial so
+  // the item reason below the value never repeats them.
+  if (isCatalogueEntries(item, access)) return "";
+  if (isEntryItem(item, access) && recordsOf(item.value).length === 0) return "";
   return item.reason || "";
 }
 
@@ -469,10 +518,54 @@ function emptyStateText(item, access, fallback) {
   const declared = typeof item.reason === "string" ? item.reason : "";
   if (declared && !GENERIC_EMPTY_REASONS.has(declared)) return declared;
   if (access && access.pageId === APP_CENTER_PAGE_ID) {
-    if (item.id === "entries") return EMPTY_DISCOVERY;
+    if (isEntryItem(item, access)) return EMPTY_DISCOVERY;
     if (item.id === "installed" || item.id === "upgrades") return EMPTY_INSTALLED;
   }
   return declared || fallback;
+}
+
+// isEntryItem reports whether an item holds a list of entries. Desktop
+// shortcuts and app-center catalogue entries share the `entries` label, so the
+// renderer chooses their renderer from the records they carry and only falls
+// back to page context when the list is empty.
+function isEntryItem(item, access) {
+  if (!item || typeof item !== "object") return false;
+  const records = recordsOf(item.value);
+  if (records.some(isDesktopRecord) || records.some(isCatalogueRecord)) return true;
+  if (!Array.isArray(item.value)) return false;
+  if (access && access.pageId === APP_CENTER_PAGE_ID && item.action === "install") return true;
+  if (typeof item.action === "string" && item.action.toLowerCase().includes("entry")) return true;
+  return item.label === "桌面条目" || item.label === "可安装应用";
+}
+
+// isCatalogueEntries selects the catalogue renderer. A desktop shortcut car-
+// rying shortcut fields always wins, even when the same page also carries a
+// catalogue item.
+function isCatalogueEntries(item, access) {
+  if (!item || typeof item !== "object") return false;
+  const records = recordsOf(item.value);
+  if (records.some(isDesktopRecord)) return false;
+  if (records.some(isCatalogueRecord)) return true;
+  return Boolean(access && access.pageId === APP_CENTER_PAGE_ID && item.action === "install");
+}
+
+// installEntryOf resolves the entry the catalogue install control submits:
+// the page must declare the action, the session role must admit it, and the
+// payload must carry the route. It returns null when no install entry exists.
+export function installEntryOf(item, access) {
+  if (!item || !permits(access, item.action)) return null;
+  const action = actionOf(access, item.action) || {};
+  const entry = action.entry || item.entry || null;
+  if (!entry || typeof entry.path !== "string" || entry.path === "") return null;
+  return entry;
+}
+
+function installDeniedReason(item, access) {
+  if (item && typeof item.reason === "string" && item.reason !== "" && !GENERIC_EMPTY_REASONS.has(item.reason)) {
+    return item.reason;
+  }
+  if (access && access.readOnly) return access.readOnlyReason || "只读页面不提供安装入口";
+  return item && typeof item.reason === "string" && item.reason !== "" ? item.reason : REASON_NO_INSTALL_ENTRY;
 }
 
 // ITEM_ACTIONS_OWNED names the items whose renderer already offers the item's
@@ -511,7 +604,7 @@ const REASON_NO_NAME = "对象缺少名称，无法定位";
 // reference the projection cannot complete keeps its control disabled and
 // states why, so an entry never vanishes silently.
 function renderItemAction(item, access) {
-  if (item.rowWise || ITEM_ACTIONS_OWNED.has(item.id)) return "";
+  if (item.rowWise || ITEM_ACTIONS_OWNED.has(item.id) || isEntryItem(item, access)) return "";
   if (!permits(access, item.action)) return "";
   const action = actionOf(access, item.action) || {};
   const entry = action.entry || item.entry || null;
@@ -594,9 +687,12 @@ function renderActionButton(actionId, label, access, target = {}) {
 // renderer otherwise (KOSD-C-53).
 function renderItemValue(item, access) {
   if (item.rowWise) return renderRows(item, access);
+  if (isEntryItem(item, access)) {
+    return isCatalogueEntries(item, access)
+      ? renderCatalogueEntries(item, access)
+      : renderEntries(item, access);
+  }
   switch (item.id) {
-    case "entries":
-      return renderEntries(item, access);
     case "applications":
       return renderApplications(item);
     case "recent":
@@ -1252,6 +1348,523 @@ function renderChangesResult(changes, key) {
   return `<section class="changes" data-changes-state="read">
   <header class="changes-header"><h3>变更记录</h3>${observed}</header>
   ${items.length === 0 ? `<p class="empty">暂无变更记录</p>` : renderTable(items)}
+</section>`;
+}
+
+function installForEntry(access, key) {
+  const install = access && access.install;
+  if (!install || install.key !== key || install.pageId !== access.pageId) return null;
+  return install;
+}
+
+// renderCatalogueEntries renders the app-center catalogue. The projection
+// carries the config structure and installability judgement; the shell never
+// hardcodes an application field or chooses install behaviour itself
+// (APPSTORE-C-31, APPSTORE-C-82, APPSTORE-C-83).
+function renderCatalogueEntries(item, access) {
+  const entries = recordsOf(item.value);
+  if (entries.length === 0) {
+    return `<p class="empty" data-empty="entries">${escapeHtml(emptyStateText(item, access, EMPTY_DISCOVERY))}</p>`;
+  }
+  const installEntry = installEntryOf(item, access);
+  const notice = installEntry
+    ? ""
+    : `<p class="reason install-unavailable" data-install-unavailable="true">${escapeHtml(installDeniedReason(item, access))}</p>`;
+  const cards = entries.map((entry, index) => renderCatalogueEntry(item, entry, index, access, installEntry)).join("");
+  return `${notice}<div class="catalogue-entries" data-catalogue-entries="true">${cards}</div>`;
+}
+
+function renderCatalogueEntry(item, entry, index, access, installEntry) {
+  const key = catalogueEntryKey(entry, index);
+  const active = installForEntry(access, key);
+  const status = catalogueStatus(entry);
+  const name = typeof entry.name === "string" && entry.name !== ""
+    ? entry.name
+    : typeof entry.id === "string" && entry.id !== "" ? entry.id : "未命名条目";
+  const description = typeof entry.description === "string" && entry.description !== ""
+    ? `<p class="catalogue-description">${escapeHtml(entry.description)}</p>`
+    : "";
+  const reason = status.installable
+    ? ""
+    : `<p class="reason catalogue-reason" data-entry-reason="true">不可安装：${escapeHtml(status.reason)}</p>`;
+  return `<article class="catalogue-entry" data-catalogue-entry="${escapeHtml(key)}" data-entry-id="${escapeHtml(entry.id || "")}" data-entry-source="${escapeHtml(entry.source || "")}" data-installable="${status.installable}">
+  <header class="catalogue-entry-header">
+    <div class="catalogue-entry-heading">
+      <h3>${escapeHtml(name)}</h3>
+      ${description}
+    </div>
+    <span class="catalogue-state" data-installable="${status.installable}">${status.installable ? "可安装" : "不可安装"}</span>
+  </header>
+  <dl class="catalogue-meta">
+    <div class="meta-row"><dt>标识</dt><dd data-entry-id-value="true">${escapeHtml(entry.id || "未给出")}</dd></div>
+    <div class="meta-row"><dt>版本</dt><dd>${escapeHtml(entry.version || "未给出")}</dd></div>
+    <div class="meta-row"><dt>来源</dt><dd>${escapeHtml(entry.source || "未给出")}</dd></div>
+    <div class="meta-row"><dt>包摘要</dt><dd class="catalogue-digest">${escapeHtml(entry.digest || "未给出")}</dd></div>
+    <div class="meta-row"><dt>依赖</dt><dd>${renderDependencies(entry.dependencies)}</dd></div>
+    <div class="meta-row"><dt>声明权限</dt><dd data-entry-permissions="true">${renderPermissions(entry.permissions)}</dd></div>
+    <div class="meta-row"><dt>安装状态</dt><dd>${status.installable ? "可安装" : "不可安装"}</dd></div>
+  </dl>
+  ${reason}
+  ${renderCatalogueConfig(entry)}
+  ${renderCatalogueInstall(item, entry, index, access, installEntry, active)}
+</article>`;
+}
+
+function renderDependencies(dependencies) {
+  const list = Array.isArray(dependencies) ? dependencies.filter(Boolean) : [];
+  if (list.length === 0) return "无声明依赖";
+  return list
+    .map((dependency) => {
+      if (typeof dependency === "string") return escapeHtml(dependency);
+      const name = typeof dependency.name === "string" ? dependency.name : "";
+      const version = typeof dependency.version === "string" && dependency.version !== "" ? ` ${dependency.version}` : "";
+      const optional = dependency.optional ? "（可选）" : "";
+      return `<span class="dependency">${escapeHtml(name + version + optional)}</span>`;
+    })
+    .join("、");
+}
+
+function renderPermissions(permissions) {
+  if (permissions === null) return `<span class="permission-unverified">无法验证权限声明</span>`;
+  if (!Array.isArray(permissions) || permissions.length === 0) return "无额外窗口权限";
+  return permissions.map((name) => `<code class="permission-name">${escapeHtml(name)}</code>`).join("、");
+}
+
+function renderCatalogueConfig(entry) {
+  const config = configStructure(entry);
+  if (!config.usable) {
+    return `<section class="catalogue-config" data-config-state="missing"><h4>安装参数</h4><p class="reason">${escapeHtml(config.reason)}</p></section>`;
+  }
+  if (config.fields.length === 0) {
+    return `<section class="catalogue-config" data-config-state="empty"><h4>安装参数</h4><p class="hint">此定义显式声明无安装参数，可直接预检。</p></section>`;
+  }
+  const fields = config.fields
+    .map((field) => `<li data-config-field="${escapeHtml(field.name)}"><span class="config-field-name">${escapeHtml(fieldLabel(field))}</span><span class="config-field-help">${escapeHtml(fieldHelp(field))}</span></li>`)
+    .join("");
+  return `<section class="catalogue-config" data-config-state="ready"><h4>安装参数</h4><ul class="config-fields">${fields}</ul></section>`;
+}
+
+function renderCatalogueInstall(item, entry, index, access, installEntry, active) {
+  const key = catalogueEntryKey(entry, index);
+  if (active && active.stage === "accepted") return renderInstallAccepted(active);
+  if (active && (active.stage === "plan" || active.stage === "confirming")) return renderInstallPlan(active, item, entry, access);
+  if (active && active.stage === "preflight") return renderInstallPreflightPending(active);
+  if (active && active.stage === "preflight-failed") return renderInstallPreflightFailure(active);
+  const status = catalogueStatus(entry);
+  if (!status.installable || !installEntry) return "";
+  return renderInstallForm(entry, index, key, active && active.stage === "form" ? active : null);
+}
+
+function renderInstallSteps(current) {
+  const steps = INSTALL_STEPS.map((label, index) => {
+    const number = index + 1;
+    const active = number === current;
+    return `<li class="install-step" data-install-step="${number}"${active ? ' aria-current="step"' : ""}>${number} ${escapeHtml(label)}${active ? '<span class="sr-only">（当前步骤）</span>' : ""}</li>`;
+  }).join("");
+  return `<ol class="install-steps" data-install-steps="true" aria-label="安装步骤">${steps}</ol>`;
+}
+
+function installControlOf(field) {
+  if (field.sensitive) return "text";
+  if (field.control) return field.control;
+  if (field.type === "integer" || field.type === "number") return "number";
+  if (field.type === "boolean") return "switch";
+  if (field.type === "enum") return "select";
+  return "text";
+}
+
+function installFieldValue(field, draft) {
+  const fields = draft && draft.fields && typeof draft.fields === "object" ? draft.fields : {};
+  if (Object.prototype.hasOwnProperty.call(fields, field.name)) return fields[field.name];
+  if (!field.sensitive && field.default !== undefined && field.default !== null) return field.default;
+  return "";
+}
+
+function renderInstallField(field, entryIndex, fieldIndex, draft, errors) {
+  const id = `install-${entryIndex}-${fieldIndex}`;
+  const error = errors && errors[field.name] ? String(errors[field.name]) : "";
+  const helpId = `${id}-help`;
+  const errorId = `${id}-error`;
+  const label = `${escapeHtml(fieldLabel(field))}${field.required ? '<span class="required-mark" aria-hidden="true"> *</span>' : ""}`;
+  const control = installControlOf(field);
+  const attrs = [
+    `id="${id}"`,
+    `name="config.${escapeHtml(field.name)}"`,
+    `data-install-field="${escapeHtml(field.name)}"`,
+    `data-install-control="${escapeHtml(control)}"`,
+  ];
+  if (field.required) attrs.push('required aria-required="true"');
+  if (error) attrs.push('aria-invalid="true"');
+  attrs.push(`aria-describedby="${helpId}${error ? ` ${errorId}` : ""}"`);
+  let input = "";
+  const value = installFieldValue(field, draft);
+  if (control === "switch") {
+    input = `<input type="checkbox"${attrs.join(" ")}${truthyValue(value) ? " checked" : ""}>`;
+  } else if (control === "select") {
+    const current = value === undefined || value === null ? "" : String(value);
+    const options = [];
+    if (!field.required || current === "") {
+      options.push(`<option value=""${current === "" ? " selected" : ""}>请选择</option>`);
+    }
+    for (const option of Array.isArray(field.enum) ? field.enum : []) {
+      const selected = String(option) === current ? " selected" : "";
+      options.push(`<option value="${escapeHtml(option)}"${selected}>${escapeHtml(option)}</option>`);
+    }
+    input = `<select${attrs.join(" ")}>${options.join("")}</select>`;
+  } else {
+    const type = control === "number" ? "number" : field.sensitive ? "password" : "text";
+    if (control === "number") {
+      attrs.push(`step="${field.type === "integer" ? "1" : "any"}"`);
+      if (field.minimum !== undefined && field.minimum !== null && String(field.minimum) !== "") attrs.push(`min="${escapeHtml(field.minimum)}"`);
+      if (field.maximum !== undefined && field.maximum !== null && String(field.maximum) !== "") attrs.push(`max="${escapeHtml(field.maximum)}"`);
+    }
+    if (field.sensitive) {
+      const hasSecret = draft && draft.fields && typeof draft.fields[field.name] === "string" && draft.fields[field.name] !== "";
+      if (hasSecret) attrs.push('placeholder="已填写，留空保持不变"');
+      attrs.push('autocomplete="off"');
+      input = `<input type="${type}"${attrs.join(" ")}>`;
+    } else {
+      input = `<input type="${type}"${attrs.join(" ")} value="${escapeHtml(value)}">`;
+    }
+  }
+  const help = `<p class="field-help" id="${helpId}">${escapeHtml(fieldHelp(field))}</p>`;
+  const errorHTML = error
+    ? `<p class="field-error" id="${errorId}" data-install-error="${escapeHtml(field.name)}" role="alert">请修正：${escapeHtml(error)}</p>`
+    : "";
+  if (control === "switch") {
+    return `<div class="install-field install-field-switch" data-install-field-row="${escapeHtml(field.name)}" data-invalid="${Boolean(error)}">
+    <label class="install-switch" for="${id}">${input}<span>${label}</span></label>
+    ${help}
+    ${errorHTML}
+  </div>`;
+  }
+  return `<div class="install-field" data-install-field-row="${escapeHtml(field.name)}" data-invalid="${Boolean(error)}">
+    <label for="${id}">${label}</label>
+    ${input}
+    ${help}
+    ${errorHTML}
+  </div>`;
+}
+
+function renderMetaField({ id, label, name, meta, value, error, help }) {
+  const attrs = [
+    `id="${id}"`,
+    `name="${name}"`,
+    `data-install-meta="${meta}"`,
+    `value="${escapeHtml(value)}"`,
+    "required",
+    'aria-required="true"',
+  ];
+  if (error) attrs.push('aria-invalid="true"');
+  attrs.push(`aria-describedby="${id}-help${error ? ` ${id}-error` : ""}"`);
+  return `<div class="install-field" data-install-field-row="${escapeHtml(meta)}" data-invalid="${Boolean(error)}">
+    <label for="${id}">${escapeHtml(label)}<span class="required-mark" aria-hidden="true"> *</span></label>
+    <input type="text"${attrs.join(" ")}>
+    <p class="field-help" id="${id}-help">${escapeHtml(help)}</p>
+    ${error ? `<p class="field-error" id="${id}-error" data-install-error="${escapeHtml(meta)}" role="alert">请修正：${escapeHtml(error)}</p>` : ""}
+  </div>`;
+}
+
+function renderInstallForm(entry, entryIndex, key, active) {
+  const draft = active && active.draft ? active.draft : null;
+  const errors = active && active.errors ? active.errors : {};
+  const name = draft && typeof draft.name === "string" ? draft.name : (entry.id || "");
+  const namespace = draft && typeof draft.namespace === "string" ? draft.namespace : DEFAULT_TARGET_NAMESPACE;
+  const config = configStructure(entry);
+  const fields = config.usable
+    ? config.fields.map((field, index) => renderInstallField(field, entryIndex, index, draft, errors)).join("")
+    : "";
+  const configHTML = config.usable
+    ? config.fields.length === 0
+      ? `<p class="hint">此定义显式声明无安装参数，可直接预检。</p>`
+      : `<div class="install-grid">${fields}</div>`
+    : `<p class="reason">${escapeHtml(config.reason)}</p>`;
+  const metadata = [
+    renderMetaField({
+      id: `install-${entryIndex}-name`,
+      label: "实例名称",
+      name: "instanceName",
+      meta: "name",
+      value: name,
+      error: errors.$name ? String(errors.$name) : "",
+      help: "创建后的 Application 名称",
+    }),
+    renderMetaField({
+      id: `install-${entryIndex}-namespace`,
+      label: "目标命名空间",
+      name: "namespace",
+      meta: "namespace",
+      value: namespace,
+      error: errors.$namespace ? String(errors.$namespace) : "",
+      help: "应用与下游对象写入的命名空间",
+    }),
+    `<div class="install-field install-static-field">
+      <span class="install-label">安装版本</span>
+      <p class="install-static">${escapeHtml(entry.version || "未给出")}${entry.source ? ` · ${escapeHtml(entry.source)}` : ""}</p>
+      <p class="field-help">由所选目录条目提供</p>
+    </div>`,
+  ].join("");
+  return `<form class="install-wizard install-form" data-install-form="${escapeHtml(key)}" data-install-entry="${escapeHtml(entry.id || "")}" novalidate>
+  ${renderInstallSteps(1)}
+  <fieldset class="install-section">
+    <legend>实例</legend>
+    <div class="install-grid">${metadata}</div>
+  </fieldset>
+  <fieldset class="install-section">
+    <legend>安装参数</legend>
+    ${configHTML}
+  </fieldset>
+  <div class="install-actions">
+    <button type="submit" class="install-submit">生成安装预检</button>
+  </div>
+</form>`;
+}
+
+function renderInstallPreflightPending(active) {
+  return `<section class="install-wizard" data-install-stage="preflight">
+  ${renderInstallSteps(2)}
+  <p class="install-state" data-install-state="loading">正在生成安装预检…</p>
+  <p class="hint">预检只读取计划，不创建对象。</p>
+  <div class="install-actions"><button type="button" data-install-cancel="${escapeHtml(active.key)}">取消</button></div>
+</section>`;
+}
+
+function renderInstallPreflightFailure(active) {
+  return `<section class="install-wizard" data-install-stage="preflight-failed">
+  ${renderInstallSteps(2)}
+  ${renderFormFailure(active.failure, "install-preflight")}
+  <p class="hint">预检未创建任何对象；可以重试或返回修改参数。</p>
+  <div class="install-actions">
+    <button type="button" data-install-retry-preflight="${escapeHtml(active.key)}">重新预检</button>
+    <button type="button" data-install-edit="${escapeHtml(active.key)}">返回修改参数</button>
+    <button type="button" data-install-cancel="${escapeHtml(active.key)}">取消</button>
+  </div>
+</section>`;
+}
+
+function renderPlanParam(field, values) {
+  const value = Object.prototype.hasOwnProperty.call(values, field.name) ? values[field.name] : undefined;
+  let text = "";
+  if (field.sensitive) {
+    text = value !== undefined && value !== null && value !== "" ? "已设置（不回显）" : "未设置";
+  } else if (value === undefined) {
+    text = "未填写（由控制面取默认值）";
+  } else {
+    text = `${formatInstallValue(field, value)}（${fieldTypeLabel(field)}）`;
+  }
+  return `<div class="plan-param" data-plan-field="${escapeHtml(field.name)}" data-sensitive="${Boolean(field.sensitive)}"><dt>${escapeHtml(fieldLabel(field))}</dt><dd>${escapeHtml(text)}</dd></div>`;
+}
+
+function renderPlanDiff(plan, redact) {
+  const groups = [
+    ["create", "将创建", Array.isArray(plan.create) ? plan.create : []],
+    ["update", "将改写", Array.isArray(plan.update) ? plan.update : []],
+    ["delete", "将删除", Array.isArray(plan.delete) ? plan.delete : []],
+  ];
+  const rendered = [];
+  for (const [kind, title, items] of groups) {
+    if (items.length === 0) continue;
+    const rows = items
+      .map((item) => {
+        const ref = item && item.ref ? item.ref : item;
+        const label = objectLabel(ref) || "未给出对象";
+        const changes = item && Array.isArray(item.changes)
+          ? item.changes.map((change) => (change && change.path ? String(change.path) : "")).filter(Boolean)
+          : [];
+        const suffix = changes.length > 0 ? `（${changes.join("、")}）` : "";
+        return `<li data-plan-object="${kind}">${escapeHtml(redact(label + suffix))}</li>`;
+      })
+      .join("");
+    rendered.push(`<div class="plan-diff-group" data-plan-diff="${kind}"><h5>${escapeHtml(title)}</h5><ul class="values">${rows}</ul></div>`);
+  }
+  return rendered.length > 0 ? rendered.join("") : `<p class="empty">无对象差异</p>`;
+}
+
+function renderPlanWarnings(warnings, redact) {
+  const list = Array.isArray(warnings) ? warnings.filter(Boolean) : [];
+  if (list.length === 0) return "";
+  const rows = list
+    .map((warning) => {
+      const code = warning && warning.code ? String(warning.code) : "";
+      const message = warning && warning.message ? String(warning.message) : typeof warning === "string" ? warning : code;
+      return `<li${code ? ` data-warning-code="${escapeHtml(code)}"` : ""}>${escapeHtml(redact(message || code))}</li>`;
+    })
+    .join("");
+  return `<section class="install-section" data-install-section="warnings"><h4>预检提示</h4><ul class="values">${rows}</ul></section>`;
+}
+
+function renderInstallPlan(active, item, entry, access) {
+  const plan = active.plan && typeof active.plan === "object" ? active.plan : {};
+  const refusal = active.refusal && typeof active.refusal === "object"
+    ? active.refusal
+    : plan.refusal && typeof plan.refusal === "object" ? plan.refusal : null;
+  const values = active.typedConfig && typeof active.typedConfig === "object" ? active.typedConfig : {};
+  const fields = configStructure(entry).fields;
+  const secrets = fields
+    .filter((field) => field.sensitive)
+    .map((field) => values[field.name])
+    .filter((value) => value !== undefined && value !== null && String(value) !== "");
+  const redact = (text) => secrets.reduce((acc, secret) => acc.split(String(secret)).join("***"), String(text ?? ""));
+  const target = active.target && typeof active.target === "object" ? active.target : {};
+  const namespace = target.namespace || (active.draft && active.draft.namespace) || "";
+  const name = target.name || (active.draft && active.draft.name) || "";
+  const owner = access && access.username ? access.username : "当前会话";
+  const blockers = [];
+  if (refusal) blockers.push(redact(refusal.message || refusal.code || "预检被拒绝"));
+  for (const key of ["blockers", "blocked"]) {
+    if (!Array.isArray(plan[key])) continue;
+    for (const blocker of plan[key]) {
+      blockers.push(redact(typeof blocker === "string" ? blocker : (blocker && (blocker.message || blocker.reason)) || "存在阻塞项"));
+    }
+  }
+  const status = catalogueStatus(entry);
+  const installEntry = installEntryOf(item, access);
+  if (!refusal && blockers.length === 0) {
+    if (!status.installable) blockers.push(status.reason);
+    else if (!installEntry) blockers.push(installDeniedReason(item, access));
+  }
+  if (!active.manifest) blockers.push("缺少已预检的安装请求，请重新预检");
+  const seen = new Set();
+  const uniqueBlockers = blockers.filter((message) => {
+    const text = String(message || "");
+    if (text === "" || seen.has(text)) return false;
+    seen.add(text);
+    return true;
+  });
+  const params = fields.length > 0
+    ? `<dl class="install-params">${fields.map((field) => renderPlanParam(field, values)).join("")}</dl>`
+    : `<p class="hint">此定义显式声明无安装参数。</p>`;
+  const planSummary = typeof plan.summary === "string" && plan.summary !== ""
+    ? `<p class="install-plan-summary" data-install-plan-summary="true">${escapeHtml(redact(plan.summary))}</p>`
+    : "";
+  const refusalLine = refusal
+    ? `<p class="reason install-refusal" data-install-refusal="${escapeHtml(refusal.code || "")}">${escapeHtml(redact(refusal.message || refusal.code || "预检被拒绝"))}</p>`
+    : "";
+  const blockedLine = uniqueBlockers.length > 0
+    ? `<p class="reason install-blocked" data-install-blocked="true">${escapeHtml(uniqueBlockers[0])}</p>`
+    : "";
+  const confirmFailure = active.confirmFailure
+    ? renderFormFailure(active.confirmFailure, "install-confirm")
+    : "";
+  const confirm = uniqueBlockers.length === 0
+    ? active.confirming
+      ? `<button type="button" class="install-confirm" data-install-confirm="${escapeHtml(active.key)}" disabled data-pending="true">正在提交…</button>`
+      : `<button type="button" class="install-confirm" data-install-confirm="${escapeHtml(active.key)}">确认安装</button>`
+    : "";
+  const statusLine = refusal || uniqueBlockers.length > 0
+    ? `<p class="install-state" data-install-state="blocked">预检未通过 · 尚未创建对象</p>`
+    : `<p class="install-state" data-install-state="passed">预检通过 · 尚未创建对象</p>`;
+  return `<section class="install-wizard" data-install-stage="${escapeHtml(active.stage)}" data-install-plan="true">
+  ${renderInstallSteps(2)}
+  ${statusLine}
+  ${planSummary}
+  <dl class="install-summary">
+    <div class="meta-row"><dt>版本</dt><dd>${escapeHtml(entry.version || "未给出")}</dd></div>
+    <div class="meta-row"><dt>来源</dt><dd>${escapeHtml(entry.source || "未给出")}</dd></div>
+    <div class="meta-row"><dt>目标 / 所有者</dt><dd>${escapeHtml(`${namespace}/${name}`)} · ${escapeHtml(owner)}</dd></div>
+    <div class="meta-row"><dt>目标命名空间</dt><dd data-install-target-namespace="${escapeHtml(namespace)}">${escapeHtml(namespace)}</dd></div>
+    <div class="meta-row"><dt>声明权限</dt><dd>${renderPermissions(entry.permissions)}</dd></div>
+    <div class="meta-row"><dt>依赖</dt><dd>${renderDependencies(entry.dependencies)}</dd></div>
+  </dl>
+  <section class="install-section" data-install-section="params"><h4>安装参数</h4>${params}</section>
+  <section class="install-section" data-install-section="plan"><h4>对象差异</h4>${renderPlanDiff(plan, redact)}</section>
+  ${renderPlanWarnings(plan.warnings, redact)}
+  ${refusalLine}
+  ${blockedLine}
+  ${confirmFailure}
+  <div class="install-actions">
+    ${confirm}
+    <button type="button" data-install-edit="${escapeHtml(active.key)}"${active.confirming ? " disabled" : ""}>返回修改参数</button>
+    <button type="button" data-install-cancel="${escapeHtml(active.key)}"${active.confirming ? " disabled" : ""}>取消</button>
+  </div>
+</section>`;
+}
+
+function renderInstallConditions(conditions) {
+  const list = Array.isArray(conditions) ? conditions.filter(Boolean) : [];
+  if (list.length === 0) return "";
+  const rows = list
+    .map((condition) => {
+      const type = condition.type ? String(condition.type) : "条件";
+      const status = condition.status ? String(condition.status) : "";
+      const reason = condition.reason ? String(condition.reason) : "";
+      const message = condition.message ? String(condition.message) : "";
+      const detail = [reason, message].filter(Boolean).join("：");
+      return `<li data-condition-type="${escapeHtml(type)}" data-condition-status="${escapeHtml(status)}"><strong>${escapeHtml(type)}</strong>${status ? `（${escapeHtml(status)}）` : ""}${detail ? ` · ${escapeHtml(detail)}` : ""}</li>`;
+    })
+    .join("");
+  return `<ul class="install-conditions" data-install-conditions="true">${rows}</ul>`;
+}
+
+function renderInstallAccepted(active) {
+  const ref = active.accepted ? active.accepted.ref : null;
+  const repeated = active.accepted && active.accepted.idempotent ? "（重复提交，结果不变）" : "";
+  const refText = ref ? refLabel(ref) : "";
+  const accepted = `<section class="accepted install-accepted" data-install-accepted="true" data-idempotent="${Boolean(active.accepted && active.accepted.idempotent)}">
+    <h4>安装已受理${escapeHtml(repeated)}</h4>
+    ${refText ? `<p class="accepted-ref">对象：${escapeHtml(refText)}</p>` : ""}
+    <p class="hint">受理不等于成功；进度与终态从控制面读回。</p>
+  </section>`;
+  const result = active.result || null;
+  let resultHTML = "";
+  let retry = "";
+  let close = true;
+  if (!result) {
+    resultHTML = `<p class="install-state" data-install-result="reading">正在读取安装进度…</p>`;
+  } else if (result.failure) {
+    const failure = result.failure;
+    const code = failure && failure.code ? failure.code : "internal";
+    const message = failure && failure.message ? failure.message : "安装进度读取失败";
+    const stage = failure && failure.stage ? ` · ${escapeHtml(failure.stage)}` : "";
+    resultHTML = `<section class="failure" data-install-result="read-failed" data-code="${escapeHtml(code)}">
+      <p class="message">${escapeHtml(message)}</p>
+      <p class="detail">${escapeHtml(code)}${stage}</p>
+    </section>`;
+    retry = `<button type="button" data-install-retry-read="${escapeHtml(active.key)}">重新读取进度</button>`;
+  } else if (!result.row) {
+    resultHTML = `<p class="install-state" data-install-result="pending" data-install-phase="">安装已受理 · 等待实例出现</p>
+      <p class="hint">尚未读到就绪结果，不列为安装成功。</p>`;
+  } else {
+    const row = result.row;
+    const phase = typeof row.phase === "string" && row.phase !== "" ? row.phase : "未给出";
+    const health = typeof row.health === "string" && row.health !== "" ? row.health : "未给出";
+    const ready = row.phase === "Ready";
+    const failed = row.phase === "Failed";
+    const state = ready ? "ready" : failed ? "failed" : "pending";
+    const title = ready ? "安装完成：已就绪" : failed ? "安装失败" : `安装已受理 · ${phase}`;
+    const conditions = Array.isArray(row.conditions) ? row.conditions : [];
+    let reason = "";
+    if (failed) {
+      const messages = conditions.map((condition) => condition && (condition.message || condition.reason)).filter(Boolean);
+      reason = messages.length > 0
+        ? `<p class="reason" data-install-failure-reason="true">${escapeHtml(messages.join("；"))}</p>`
+        : `<p class="reason" data-install-failure-reason="true">控制面未给出失败原因；请查看程序管理或最近事件。</p>`;
+    }
+    const version = typeof row.currentVersion === "string" && row.currentVersion !== "" ? row.currentVersion : "";
+    const hint = !ready && !failed ? `<p class="hint">尚未读到就绪结果，不列为安装成功。</p>` : "";
+    resultHTML = `<section class="install-result" data-install-result="${state}" data-install-phase="${escapeHtml(row.phase || "")}">
+      <h4>${escapeHtml(title)}</h4>
+      ${reason}
+      <dl class="install-result-meta">
+        <div class="meta-row"><dt>阶段</dt><dd>${escapeHtml(phase)}</dd></div>
+        <div class="meta-row"><dt>健康</dt><dd>${escapeHtml(health)}</dd></div>
+        ${version ? `<div class="meta-row"><dt>版本</dt><dd>${escapeHtml(version)}</dd></div>` : ""}
+      </dl>
+      ${renderInstallConditions(conditions)}
+      ${hint}
+    </section>`;
+    if (!ready && !failed) {
+      retry = `<button type="button" data-install-retry-read="${escapeHtml(active.key)}">重新读取进度</button>`;
+    }
+  }
+  const actions = retry || close
+    ? `<div class="install-actions">${retry}<button type="button" data-install-close="${escapeHtml(active.key)}">返回应用中心</button></div>`
+    : "";
+  return `<section class="install-wizard" data-install-stage="accepted">
+  ${renderInstallSteps(3)}
+  ${accepted}
+  ${resultHTML}
+  ${actions}
 </section>`;
 }
 

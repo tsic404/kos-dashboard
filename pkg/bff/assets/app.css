@@ -1975,3 +1975,426 @@ body {
   white-space: nowrap;
   border-radius: 7px;
 }
+
+/* App-center catalogue and install wizard */
+
+.catalogue-entries {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.9rem;
+}
+
+.catalogue-entry {
+  min-width: 0;
+  padding: 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.catalogue-entry-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.6rem;
+}
+
+.catalogue-entry-heading h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.catalogue-description {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.catalogue-state {
+  flex: 0 0 auto;
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.catalogue-state[data-installable="true"] {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+}
+
+.catalogue-state[data-installable="false"] {
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 40%, var(--line));
+}
+
+.catalogue-meta,
+.install-summary,
+.install-result-meta,
+.install-params {
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.25rem;
+  font-size: 0.84rem;
+}
+
+.catalogue-meta {
+  padding: 0.6rem 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.meta-row,
+.plan-param {
+  display: grid;
+  grid-template-columns: minmax(7rem, 0.35fr) minmax(0, 1fr);
+  gap: 0.75rem;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.meta-row dt,
+.plan-param dt {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.meta-row dd,
+.plan-param dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.catalogue-digest {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+}
+
+.dependency,
+.permission-name {
+  overflow-wrap: anywhere;
+}
+
+.permission-name {
+  padding: 0.05rem 0.3rem;
+  border: 1px solid var(--line);
+  border-radius: 0.3rem;
+  background: var(--layer);
+  font-size: 0.75rem;
+}
+
+.permission-unverified {
+  color: var(--bad);
+}
+
+.catalogue-reason,
+.install-unavailable {
+  margin: 0.55rem 0 0;
+  color: var(--bad);
+  font-size: 0.82rem;
+}
+
+.catalogue-config {
+  margin-top: 0.65rem;
+}
+
+.catalogue-config h4,
+.install-wizard h4,
+.install-section legend,
+.install-section h4,
+.plan-diff-group h5 {
+  margin: 0 0 0.3rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.catalogue-config .hint,
+.catalogue-config .reason {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.config-fields {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.35rem 0.9rem;
+}
+
+.config-fields li {
+  display: grid;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.config-field-name {
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.config-field-help,
+.field-help {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.74rem;
+  overflow-wrap: anywhere;
+}
+
+.install-wizard {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
+.install-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  margin: 0 0 0.6rem;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.install-step + .install-step::before {
+  content: "›";
+  margin-right: 0.65rem;
+  color: var(--muted);
+}
+
+.install-step[aria-current="step"] {
+  color: var(--text);
+  font-weight: 650;
+}
+
+.install-section {
+  min-width: 0;
+  margin: 0.6rem 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.install-section legend {
+  padding: 0;
+  margin-bottom: 0.45rem;
+}
+
+.install-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem 0.9rem;
+}
+
+.install-field {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+  font-size: 0.82rem;
+}
+
+.install-field label {
+  font-size: 0.8rem;
+}
+
+.install-field input,
+.install-field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 2rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.install-field[data-invalid="true"] input,
+.install-field[data-invalid="true"] select {
+  border-color: var(--bad);
+}
+
+.install-switch {
+  display: flex !important;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2rem;
+}
+
+.install-switch input[type="checkbox"] {
+  width: auto;
+  min-height: 0;
+  margin: 0;
+}
+
+.install-static-field {
+  align-content: start;
+}
+
+.install-label,
+.install-static {
+  font-size: 0.8rem;
+}
+
+.install-static {
+  margin: 0;
+  min-height: 2rem;
+  padding: 0.35rem 0;
+}
+
+.required-mark {
+  color: var(--bad);
+}
+
+.field-error {
+  margin: 0;
+  color: var(--bad);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+.install-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.7rem;
+}
+
+.shell .install-submit,
+.shell .install-confirm {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.shell .install-submit:hover,
+.shell .install-confirm:hover {
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
+  border-color: color-mix(in srgb, var(--accent) 88%, var(--text));
+}
+
+.install-state {
+  margin: 0 0 0.45rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.install-state[data-install-state="passed"] {
+  color: var(--ok);
+}
+
+.install-state[data-install-state="blocked"] {
+  color: var(--bad);
+}
+
+.install-state[data-install-state="loading"] {
+  color: var(--muted);
+}
+
+.install-plan-summary {
+  margin: 0 0 0.45rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.install-summary {
+  padding: 0.55rem 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.install-params {
+  gap: 0.3rem;
+}
+
+.plan-diff-group + .plan-diff-group {
+  margin-top: 0.45rem;
+}
+
+.plan-diff-group .values {
+  margin: 0;
+}
+
+.install-refusal,
+.install-blocked {
+  margin: 0.5rem 0 0;
+  color: var(--bad);
+  font-size: 0.82rem;
+}
+
+.install-result {
+  margin-top: 0.45rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--line);
+}
+
+.install-result[data-install-result="ready"] h4 {
+  color: var(--ok);
+}
+
+.install-result[data-install-result="failed"] h4 {
+  color: var(--bad);
+}
+
+.install-result .reason {
+  margin: 0.3rem 0;
+  font-size: 0.82rem;
+}
+
+.install-conditions {
+  margin: 0.4rem 0 0;
+  padding-left: 1.1rem;
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.install-conditions li + li {
+  margin-top: 0.2rem;
+}
+
+.install-wizard .hint {
+  margin: 0.3rem 0 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.install-wizard .failure {
+  margin: 0.45rem 0;
+}
+
+/* First-login password form */
+
+.password-change {
+  max-width: 24rem;
+}
+
+.password-change button[type="submit"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+@media (max-width: 760px) {
+  .install-grid,
+  .config-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .meta-row,
+  .plan-param {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.1rem;
+  }
+}

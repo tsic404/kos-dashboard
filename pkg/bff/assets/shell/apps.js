@@ -32,15 +32,18 @@ export function appOrigin(app) {
   }
 }
 
-// iconURL resolves the manifest icon against the application origin. An icon
-// from another origin is not loaded (KOSD-C-73).
+// iconURL resolves the manifest icon against the application origin's root.
+// Package assets are addressed from that root (KOSD-C-73), so an entry at
+// /assets/index.html with icon assets/icon.svg resolves to /assets/icon.svg
+// instead of the duplicated /assets/assets/icon.svg. An icon from another
+// origin is not loaded.
 export function iconURL(app) {
   if (!app || typeof app.icon !== "string" || app.icon === "") return "";
   const origin = appOrigin(app);
   if (!origin) return "";
   let resolved = null;
   try {
-    resolved = new URL(app.icon, app.entry);
+    resolved = new URL(app.icon, `${origin}/`);
   } catch {
     return "";
   }

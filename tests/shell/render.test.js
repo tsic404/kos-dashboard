@@ -4,13 +4,16 @@ import test from "node:test";
 import {
   renderItem,
   renderPage,
+  renderPasswordChange,
   renderValue,
   roleAllows,
   sourceLabel,
 } from "../../pkg/bff/assets/shell/render.js";
 import {
   appCenterPage,
+  catalogueEntry,
   desktopPage,
+  installedActions,
   installedPage,
   instanceRow,
   objectRef,
@@ -790,3 +793,378 @@ test("双 item 同实例__预检只挂在发起 item 且该行移除后独立读
   assert.match(standalone, /data-preflight-result="ready"/);
   assert.ok(standalone.includes("卸载完成"));
 });
+
+test("目录条目按语义渲染__不依赖 entries 标识且保留桌面快捷方式分派", () => {
+  const entry = catalogueEntry();
+  const cataloguePage = {
+    id: "app-center",
+    title: "应用中心",
+    location: "panel",
+    readOnly: false,
+    sources: ["computed"],
+    items: [
+      {
+        id: "catalogue",
+        label: "可安装应用",
+        source: "computed",
+        action: "install",
+        value: [entry],
+      },
+    ],
+    actions: installedActions,
+  };
+  const html = renderPage(cataloguePage, { role: "Owner", username: "owner" });
+  assert.match(html, /data-catalogue-entry="kos-appstore::whoami"/);
+  assert.equal((html.match(/data-install-form=/g) || []).length, 1, "目录条目应生成安装表单");
+  assert.ok(html.includes('data-install-form="kos-appstore::whoami"'));
+  assert.ok(html.includes("生成安装预检"));
+  assert.ok(html.includes("Whoami"));
+  assert.ok(html.includes("1.10.0"));
+  assert.ok(html.includes(entry.digest));
+  assert.ok(html.includes("无声明依赖"));
+  assert.ok(html.includes("无额外窗口权限"));
+  assert.ok(html.includes("可安装"));
+  assert.ok(html.includes("Number of echo server replicas."));
+  assert.ok(html.includes("整数 · 1–3 · 默认 1"));
+  assert.ok(html.includes('data-install-step="1" aria-current="step"'));
+
+  const desktopItem = {
+    id: "shortcuts",
+    label: "快捷方式",
+    source: "object",
+    action: "remove-entry",
+    value: desktopPage.items[0].value,
+  };
+  const desktopHtml = renderItem(desktopItem, { actions: desktopPage.actions, role: "Owner" });
+  assert.match(desktopHtml, /data-entry="media-desktop"/);
+  assert.ok(!desktopHtml.includes("data-catalogue-entry"), "桌面快捷方式被目录渲染器接管");
+});
+
+test("目录条目展示依赖权限与不可安装原因__不生成表单", () => {
+  const blocked = catalogueEntry({
+    id: "gpu",
+    name: "GPU",
+    installable: false,
+    reason: "缺少能力 gpu",
+    dependencies: [{ name: "gpu", version: "v1" }],
+    permissions: ["notifications", "clipboard-read"],
+    config: [],
+  });
+  const page = appCenterPage({ entries: [blocked] });
+  const html = renderPage(page, { role: "Owner" });
+  assert.ok(html.includes("不可安装：缺少能力 gpu"));
+  assert.ok(html.includes("gpu v1"));
+  assert.ok(html.includes("notifications"));
+  assert.ok(html.includes("clipboard-read"));
+  assert.ok(!html.includes("data-install-form="), "不可安装条目仍提供了安装表单");
+  assert.ok(!html.includes("生成安装预检"));
+
+  const unverified = renderPage(appCenterPage({ entries: [catalogueEntry({ permissions: null })] }), { role: "Owner" });
+  assert.ok(unverified.includes("无法验证权限声明"));
+  assert.ok(unverified.includes("无法验证声明的权限，不能安装"));
+  assert.ok(!unverified.includes("data-install-form="), "权限无法验证的条目仍提供了安装表单");
+
+  const missingConfig = renderPage(
+    appCenterPage({ entries: [{ ...catalogueEntry(), config: undefined }] }),
+    { role: "Owner" },
+  );
+  assert.ok(missingConfig.includes("缺少可验证的配置结构，不能安装"));
+  assert.ok(!missingConfig.includes("data-install-form="), "缺配置结构的条目仍提供了安装表单");
+});
+
+test("显式空配置可以直接预检__仍提供实例和命名空间输入", () => {
+  const page = appCenterPage({ entries: [catalogueEntry({ config: [] })] });
+  const html = renderPage(page, { role: "Owner" });
+  assert.ok(html.includes("此定义显式声明无安装参数，可直接预检。"));
+  assert.match(html, /data-install-form="kos-appstore::whoami"/);
+  assert.equal((html.match(/<input /g) || []).length, 2, "空配置表单只应有实例名和命名空间两项输入");
+  assert.ok(html.includes('data-install-meta="name"'));
+  assert.ok(html.includes('data-install-meta="namespace"'));
+});
+
+test("无安装权限或只读页面不生成安装表单", () => {
+  const entry = catalogueEntry();
+  const page = appCenterPage({ entries: [entry], actions: [] });
+  const html = renderPage(page, { role: "Guest" });
+  assert.ok(html.includes("当前会话没有安装入口"));
+  assert.ok(!html.includes("data-install-form="));
+  assert.ok(!html.includes("生成安装预检"));
+
+  const readOnly = renderPage(
+    { ...page, readOnly: true, readOnlyReason: "页面只读" },
+    { role: "Owner" },
+  );
+  assert.match(readOnly, /data-readonly="true"/);
+  assert.ok(!readOnly.includes("data-install-form="));
+});
+
+test("敏感字段只写__表单与参数结构都不回显默认值或已填值", () => {
+  const secret = {
+    name: "apiToken",
+    description: "API token.",
+    type: "string",
+    control: "text",
+    required: true,
+    sensitive: true,
+    default: "must-not-be-used",
+  };
+  const entry = catalogueEntry({ config: [secret] });
+  const html = renderPage(appCenterPage({ entries: [entry] }), { role: "Owner" });
+  assert.ok(html.includes('data-install-field="apiToken"'));
+  assert.ok(html.includes('type="password"'));
+  assert.ok(html.includes("只写"));
+  assert.ok(!html.includes("must-not-be-used"), "敏感字段的默认值进入了表单");
+
+  const active = installState({
+    stage: "form",
+    draft: { name: "whoami", namespace: "apps", fields: { apiToken: "stored-secret" } },
+  });
+  const filled = renderPage(appCenterPage({ entries: [entry] }), { role: "Owner" }, "", null, null, active);
+  assert.ok(!filled.includes("stored-secret"), "敏感字段的已填值被回显");
+  assert.ok(filled.includes('placeholder="已填写，留空保持不变"'));
+});
+
+test("表单校验错误靠近字段且保留已填写的非敏感值", () => {
+  const active = installState({
+    stage: "form",
+    draft: { name: "demo", namespace: "apps", fields: { replicas: "9", image: "custom/image" } },
+    errors: { replicas: "取值超出允许范围（1–3）" },
+  });
+  const html = renderPage(appCenterPage(), { role: "Owner" }, "", null, null, active);
+  assert.match(html, /data-install-error="replicas"[^>]*>请修正：取值超出允许范围（1–3）/);
+  assert.ok(html.includes('value="demo"'));
+  assert.ok(html.includes('value="custom/image"'));
+  assert.match(html, /data-install-field="replicas"[^>]*aria-invalid="true"[^>]*value="9"/);
+});
+
+test("安装计划列出非敏感值、目标命名空间、所有者、权限与对象差异", () => {
+  const secret = {
+    name: "apiToken",
+    description: "API token.",
+    type: "string",
+    control: "text",
+    required: true,
+    sensitive: true,
+  };
+  const entry = catalogueEntry({
+    config: [
+      ...catalogueEntry().config,
+      secret,
+    ],
+    permissions: ["notifications"],
+  });
+  const active = installState({
+    stage: "plan",
+    draft: { name: "whoami-demo", namespace: "apps", fields: { replicas: "2", image: "img", verbose: true, apiToken: "raw-secret" } },
+    typedConfig: { replicas: 2, image: "img", verbose: true, apiToken: "raw-secret" },
+    target: { name: "whoami-demo", namespace: "apps" },
+    manifest: { apiVersion: "kos.tsic.top/v1beta1", kind: "Application" },
+    plan: {
+      summary: "计划创建 1 个对象，含 raw-secret",
+      create: [{ ref: objectRef("Application", "apps", "whoami-demo") }],
+      update: [{ ref: objectRef("ConfigMap", "apps", "whoami-demo"), changes: [{ path: "data.mode" }] }],
+      delete: [],
+      warnings: [{ code: "redacted", message: "预检不回显 raw-secret" }],
+    },
+  });
+  const html = renderPage(appCenterPage({ entries: [entry] }), { role: "Owner", username: "owner" }, "", null, null, active);
+  assert.ok(html.includes("预检通过 · 尚未创建对象"));
+  assert.ok(html.includes("2（整数）"));
+  assert.ok(html.includes("是（布尔）"));
+  assert.ok(html.includes("img（文本）"));
+  assert.ok(html.includes("已设置（不回显）"));
+  assert.ok(!html.includes("raw-secret"), "预检结果回显了敏感值");
+  assert.ok(html.includes("***"));
+  assert.ok(html.includes('data-install-target-namespace="apps"'));
+  assert.ok(html.includes("apps/whoami-demo"));
+  assert.ok(html.includes("owner"));
+  assert.ok(html.includes("notifications"));
+  assert.ok(html.includes("Application/apps/whoami-demo"));
+  assert.ok(html.includes("data-plan-diff=\"update\""));
+  assert.ok(html.includes("data.mode"));
+  assert.match(html, /data-install-confirm="kos-appstore::whoami"/);
+  assert.ok(html.includes("确认安装"));
+  assert.ok(html.includes("返回修改参数"));
+  assert.ok(html.includes('data-install-step="2" aria-current="step"'));
+});
+
+test("安装计划被拒绝或确认失败时不提供确认并显示原因", () => {
+  const refused = installState({
+    stage: "plan",
+    plan: { create: [], update: [], delete: [], warnings: [] },
+    refusal: { code: "capability_missing", message: "缺少能力 gpu" },
+    typedConfig: {},
+    target: { name: "whoami", namespace: "apps" },
+    manifest: { kind: "Application" },
+  });
+  const refusedHtml = renderPage(appCenterPage(), { role: "Owner" }, "", null, null, refused);
+  assert.match(refusedHtml, /data-install-refusal="capability_missing"/);
+  assert.ok(refusedHtml.includes("缺少能力 gpu"));
+  assert.ok(refusedHtml.includes("预检未通过 · 尚未创建对象"));
+  assert.ok(!refusedHtml.includes("data-install-confirm="), "被拒绝的计划仍提供确认");
+  assert.ok(refusedHtml.includes("返回修改参数"));
+
+  const failed = installState({
+    stage: "plan",
+    plan: { create: [{ ref: objectRef("Application", "apps", "whoami") }], update: [], delete: [], warnings: [] },
+    typedConfig: {},
+    target: { name: "whoami", namespace: "apps" },
+    manifest: { kind: "Application" },
+    confirmFailure: { code: "conflict", message: "同名实例已存在", stage: "apply", status: 409 },
+  });
+  const failedHtml = renderPage(appCenterPage(), { role: "Owner" }, "", null, null, failed);
+  assert.match(failedHtml, /data-form-failure="install-confirm" data-code="conflict"/);
+  assert.ok(failedHtml.includes("同名实例已存在"));
+  assert.match(failedHtml, /data-install-confirm="kos-appstore::whoami"/);
+});
+
+test("安装结果区分受理进度、就绪、失败与读回失败", () => {
+  const base = {
+    stage: "accepted",
+    accepted: { idempotent: false, ref: objectRef("Application", "apps", "whoami") },
+    target: { name: "whoami", namespace: "apps" },
+  };
+
+  const reading = renderPage(appCenterPage(), { role: "Owner" }, "", null, null, installState({ ...base, result: null }));
+  assert.match(reading, /data-install-accepted="true"/);
+  assert.ok(reading.includes("安装已受理"));
+  assert.ok(reading.includes("受理不等于成功"));
+  assert.ok(reading.includes('data-install-result="reading"'));
+  assert.ok(!reading.includes("安装完成"), "未读到结果就报告安装完成");
+  assert.ok(reading.includes('data-install-step="3" aria-current="step"'));
+
+  const installing = renderPage(
+    appCenterPage(),
+    { role: "Owner" },
+    "",
+    null,
+    null,
+    installState({
+      ...base,
+      result: {
+        row: {
+          namespace: "apps",
+          name: "whoami",
+          phase: "Installing",
+          health: "Degraded",
+          conditions: [{ type: "Ready", status: "False", reason: "ContainersNotReady", message: "正在启动" }],
+        },
+      },
+    }),
+  );
+  assert.match(installing, /data-install-result="pending" data-install-phase="Installing"/);
+  assert.ok(installing.includes("尚未读到就绪结果，不列为安装成功。"));
+  assert.ok(installing.includes("ContainersNotReady"));
+  assert.ok(!installing.includes("安装完成"));
+  assert.match(installing, /data-install-retry-read="kos-appstore::whoami"/);
+
+  const ready = renderPage(
+    appCenterPage(),
+    { role: "Owner" },
+    "",
+    null,
+    null,
+    installState({
+      ...base,
+      result: { row: { namespace: "apps", name: "whoami", phase: "Ready", health: "Healthy", currentVersion: "1.10.0", conditions: [] } },
+    }),
+  );
+  assert.match(ready, /data-install-result="ready"/);
+  assert.ok(ready.includes("安装完成：已就绪"));
+  assert.ok(ready.includes("1.10.0"));
+
+  const failed = renderPage(
+    appCenterPage(),
+    { role: "Owner" },
+    "",
+    null,
+    null,
+    installState({
+      ...base,
+      result: {
+        row: {
+          namespace: "apps",
+          name: "whoami",
+          phase: "Failed",
+          health: "Unavailable",
+          conditions: [{ type: "Ready", status: "False", reason: "ImagePullBackOff", message: "镜像拉取失败" }],
+        },
+      },
+    }),
+  );
+  assert.match(failed, /data-install-result="failed"/);
+  assert.ok(failed.includes("安装失败"));
+  assert.ok(failed.includes("镜像拉取失败"));
+  assert.ok(!failed.includes("安装完成"));
+
+  const failedNoReason = renderPage(
+    appCenterPage(),
+    { role: "Owner" },
+    "",
+    null,
+    null,
+    installState({ ...base, result: { row: { namespace: "apps", name: "whoami", phase: "Failed", health: "Unavailable", conditions: [] } } }),
+  );
+  assert.ok(failedNoReason.includes("控制面未给出失败原因"));
+
+  const waiting = renderPage(appCenterPage(), { role: "Owner" }, "", null, null, installState({ ...base, result: { row: null } }));
+  assert.match(waiting, /data-install-result="pending"/);
+  assert.ok(waiting.includes("等待实例出现"));
+
+  const readFailed = renderPage(
+    appCenterPage(),
+    { role: "Owner" },
+    "",
+    null,
+    null,
+    installState({ ...base, result: { failure: { code: "unavailable", message: "页面读取失败", stage: "read" } } }),
+  );
+  assert.match(readFailed, /data-install-result="read-failed" data-code="unavailable"/);
+  assert.ok(readFailed.includes("页面读取失败"));
+  assert.match(readFailed, /data-install-retry-read="kos-appstore::whoami"/);
+});
+
+test("首次改密界面只显示改密表单并保留错误与提交中状态", () => {
+  const html = renderPasswordChange({
+    username: "owner",
+    error: { code: "invalid_field", message: "当前口令不正确", stage: "validate" },
+    pending: true,
+  });
+  assert.match(html, /data-form="change-password"/);
+  assert.ok(html.includes("首次登录必须修改口令"));
+  assert.ok(html.includes("owner"));
+  assert.ok(html.includes('name="currentPassword"'));
+  assert.ok(html.includes('name="newPassword"'));
+  assert.ok(html.includes('name="confirmPassword"'));
+  assert.ok(html.includes("当前口令不正确"));
+  assert.match(html, /data-form-failure="password-change" data-code="invalid_field"/);
+  assert.match(html, /type="submit"[^>]*disabled/);
+  assert.ok(html.includes('data-action="logout"'));
+  assert.ok(!html.includes("data-desktop"));
+  assert.ok(!html.includes("data-nav="));
+});
+
+// installState builds one install wizard state for a renderer case.
+function installState(overrides = {}) {
+  return {
+    key: "kos-appstore::whoami",
+    pageId: "app-center",
+    entryId: "whoami",
+    entrySource: "kos-appstore",
+    stage: "form",
+    draft: { name: "whoami", namespace: "apps", fields: {} },
+    errors: {},
+    plan: null,
+    refusal: null,
+    failure: null,
+    manifest: null,
+    typedConfig: null,
+    target: null,
+    confirming: false,
+    confirmFailure: null,
+    accepted: null,
+    result: null,
+    polling: false,
+    ...overrides,
+  };
+}
