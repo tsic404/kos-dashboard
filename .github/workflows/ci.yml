@@ -69,6 +69,61 @@ jobs:
       - name: Build the extension package
         run: make package
 
+  # The dashboard repository holds two artifacts: the BFF image (above) and the
+  # extension package (here). They share no manifest, so the package gets its
+  # own OCI repository: pushing package tags into the image repository would
+  # collide with the image's sha-/main/v* tags.
+  publish-package:
+    name: Publish the extension package
+    # The package job builds the release package with the published controller
+    # image digest; publish exactly the bytes it verified and uploaded.
+    needs: package
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kos-dashboard-release-package
+          path: dist
+
+      - uses: oras-project/setup-oras@v2
+
+      - name: Publish the package and its digest
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/tsic404/kos-dashboard-package"
+          case "$GITHUB_REF" in
+            refs/heads/main) tags=(main "sha-${GITHUB_SHA::7}") ;;
+            refs/tags/v*) tags=("$GITHUB_REF_NAME") ;;
+            *) echo "not a publish ref: $GITHUB_REF"; exit 0 ;;
+          esac
+          printf '%s' "$GHCR_TOKEN" | oras login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          cd dist
+          # Everything `make package` wrote travels together: the archive, its
+          # digest sidecar and the system component that installs it all read as
+          # one version, and `oras pull` returns all of them.
+          layers=()
+          for file in *; do
+            [ -f "$file" ] || continue
+            case "$file" in
+              *.digest) layers+=("$file:text/plain") ;;
+              *) layers+=("$file:application/octet-stream") ;;
+            esac
+          done
+          if [ "${#layers[@]}" -lt 3 ]; then
+            echo "expected the archive, its digest and the system component in dist, found: ${layers[*]:-}" >&2
+            exit 1
+          fi
+          for tag in "${tags[@]}"; do
+            oras push "${image}:${tag}" "${layers[@]}"
+          done
+
   publish:
     name: Publish ${{ matrix.image }} to GHCR
     needs: check
