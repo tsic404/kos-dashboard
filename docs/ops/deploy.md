@@ -33,6 +33,8 @@ make package \
 - `dist/kos-dashboard-<version>.tar.gz.digest`
 - `dist/kos-dashboard-systemcomponent.yaml`
 
+合入 `main` 或推送 `v*` 标签后，CI 的 `publish-package` 作业取 `package` 作业上传的 `kos-dashboard-release-package` 产物（已按控制器镜像 digest 构建并核对），把这三份文件按同一版本发布到 `ghcr.io/tsic404/kos-dashboard-package`（标签 `main`、`sha-<提交短码>` 或标签名），可用 `oras pull ghcr.io/tsic404/kos-dashboard-package:<tag>` 取回。BFF 镜像与控制器镜像仍在 `ghcr.io/tsic404/kos-dashboard` 与 `ghcr.io/tsic404/kos-dashboard-controller`，包与镜像分开存放，避免标签互相覆盖。
+
 ## 部署 BFF
 
 部署清单在 `deploy/kos-dashboard.yaml`，其中的 `ghcr.io/tsic404/kos-dashboard:v0.1.0` 只有在对应提交已由 `main` 推送发布、并显式推送 `v0.1.0` 标签后才会存在；`main` 推送本身只写 `sha-<7 位提交>` 与 `main`。部署前还要按 kosd 的[发布页](https://github.com/tsic404/kosd/blob/main/docs/release.md)完成该包首次公开设置，否则匿名拉取失败。也可由本仓 `Dockerfile` 本地构建。清单已经给出必需输入：`-address`、`-upstream`、`-console-origin`、`-app-assets-root`。
