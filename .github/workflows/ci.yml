@@ -70,10 +70,19 @@ jobs:
         run: make package
 
   publish:
-    name: Publish image to GHCR
+    name: Publish ${{ matrix.image }} to GHCR
     needs: check
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    strategy:
+      # One image failing to build must not hide the other's result.
+      fail-fast: false
+      matrix:
+        include:
+          - image: ghcr.io/tsic404/kos-dashboard
+            dockerfile: Dockerfile
+          - image: ghcr.io/tsic404/kos-dashboard-controller
+            dockerfile: Dockerfile.controller
     permissions:
       contents: read
       packages: write
@@ -85,7 +94,8 @@ jobs:
 
       - name: Publish commit or version image
         env:
-          IMAGE: ghcr.io/tsic404/kos-dashboard
+          IMAGE: ${{ matrix.image }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
         run: |
           set -euo pipefail
           short_sha="${GITHUB_SHA:0:7}"
@@ -112,6 +122,7 @@ jobs:
                   docker buildx build \
                     --push \
                     --provenance=false \
+                    -f "$DOCKERFILE" \
                     -t "$IMAGE:sha-$short_sha" \
                     --metadata-file "$metadata" \
                     .
@@ -163,43 +174,111 @@ jobs:
 
       - name: Move main to the default branch head
         env:
-          IMAGE: ghcr.io/tsic404/kos-dashboard
+          IMAGES: ghcr.io/tsic404/kos-dashboard ghcr.io/tsic404/kos-dashboard-controller
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tip_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
           tip_short="${tip_sha:0:7}"
-          if ! inspect_out="$(docker buildx imagetools inspect "$IMAGE:sha-$tip_short" --format '{{json .Manifest.Digest}}' 2>&1)"; then
-            case "$inspect_out" in
-              *"not found"*)
-                echo "main left unchanged: default branch head $tip_short has no published sha-$tip_short yet"
-                {
-                  echo "### main tag left unchanged for $IMAGE"
-                  echo ""
-                  echo "Default branch head \`$tip_short\` has no published \`sha-$tip_short\` image yet."
-                } >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-                ;;
-              *)
-                printf '%s\n' "$inspect_out" >&2
-                exit 1
-                ;;
-            esac
-          fi
-          tip_digest="$(printf '%s' "$inspect_out" | tr -d '"\n')"
-          docker buildx imagetools create --prefer-index=false -t "$IMAGE:main" "$IMAGE:sha-$tip_short"
-          digest="$(docker buildx imagetools inspect "$IMAGE:main" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          if [ -z "$digest" ] || [ "$digest" != "$tip_digest" ]; then
-            echo "::error::main digest '$digest' does not match sha-$tip_short digest '$tip_digest'"
+          for image in $IMAGES; do
+            if ! inspect_out="$(docker buildx imagetools inspect "$image:sha-$tip_short" --format '{{json .Manifest.Digest}}' 2>&1)"; then
+              case "$inspect_out" in
+                *"not found"*)
+                  echo "main left unchanged for $image: default branch head $tip_short has no published sha-$tip_short yet"
+                  {
+                    echo "### main tag left unchanged for $image"
+                    echo ""
+                    echo "Default branch head \`$tip_short\` has no published \`sha-$tip_short\` image yet."
+                  } >> "$GITHUB_STEP_SUMMARY"
+                  continue
+                  ;;
+                *)
+                  printf '%s\n' "$inspect_out" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
+            tip_digest="$(printf '%s' "$inspect_out" | tr -d '"\n')"
+            docker buildx imagetools create --prefer-index=false -t "$image:main" "$image:sha-$tip_short"
+            digest="$(docker buildx imagetools inspect "$image:main" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            if [ -z "$digest" ] || [ "$digest" != "$tip_digest" ]; then
+              echo "::error::$image main digest '$digest' does not match sha-$tip_short digest '$tip_digest'"
+              exit 1
+            fi
+            echo "Published $image@$digest"
+            echo "  $image:main (from $image:sha-$tip_short, default branch head $tip_short)"
+            {
+              echo "### Published $image"
+              echo ""
+              echo "| tag | manifest digest |"
+              echo "| --- | --- |"
+              printf '| `main` | `%s` |\n' "$digest"
+              printf '\nSource: `sha-%s` (default branch head %s).\n' "$tip_short" "$tip_short"
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  package:
+    name: Build the release package
+    needs: publish
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build the release package with the controller image digest
+        env:
+          CONTROLLER_IMAGE: ghcr.io/tsic404/kos-dashboard-controller
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          digest="$(docker buildx imagetools inspect "$CONTROLLER_IMAGE:sha-$short_sha" --format '{{json .Manifest.Digest}}' | tr -d '"\n')"
+          if [ -z "$digest" ]; then
+            echo "::error::could not read the controller manifest digest for sha-$short_sha"
             exit 1
           fi
-          echo "Published $IMAGE@$digest"
-          echo "  $IMAGE:main (from $IMAGE:sha-$tip_short, default branch head $tip_short)"
+          ref="$CONTROLLER_IMAGE@$digest"
+          make package CONTROLLER_IMAGE="$ref"
+          shopt -s nullglob
+          archives=(dist/kos-dashboard-*.tar.gz)
+          shopt -u nullglob
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one package archive in dist, found ${#archives[@]}"
+            exit 1
+          fi
+          archive="${archives[0]}"
+          # The package is the release artifact: check that the digest reached
+          # manifest.json instead of trusting the make invocation.
+          declared="$(tar -xzOf "$archive" manifest.json | jq -r '.contributions.controllers[0].runtime.image // empty')"
+          if [ "$declared" != "$ref" ]; then
+            echo "::error::package declares controller image '$declared', expected '$ref'"
+            exit 1
+          fi
+          package_digest="$(tr -d '\r\n' < "$archive.digest")"
+          echo "Controller image: $ref"
+          echo "Package digest: $package_digest"
           {
-            echo "### Published $IMAGE"
+            echo "### Release package"
             echo ""
-            echo "| tag | manifest digest |"
+            echo "| item | value |"
             echo "| --- | --- |"
-            printf '| `main` | `%s` |\n' "$digest"
-            printf '\nSource: `sha-%s` (default branch head %s).\n' "$tip_short" "$tip_short"
+            printf '| controller image | `%s` |\n' "$ref"
+            printf '| package digest | `%s` |\n' "$package_digest"
+            printf '| artifact | `%s` |\n' "$(basename "$archive")"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kos-dashboard-release-package
+          path: dist/
+          if-no-files-found: error

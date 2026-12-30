@@ -4,7 +4,14 @@
 
 ## 构建发行物
 
-控制器后端镜像由 `Dockerfile.controller` 构建（进程入口 `cmd/kos-dashboard-controller`，监听私有 8443），推送到集群可拉取的仓库后取得 digest：
+CI 的发行流程从 `main` 推送与 `v*` 标签推送触发，和 BFF 镜像同一套标签口径：
+
+- `publish` 在 `check` 通过后分别构建并推送 `ghcr.io/tsic404/kos-dashboard`（`Dockerfile`）与 `ghcr.io/tsic404/kos-dashboard-controller`（`Dockerfile.controller`，进程入口 `cmd/kos-dashboard-controller`，监听私有 8443）。`main` 推送写 `sha-<7 位提交>` 与 `main`；`v*` 标签只给同一提交已有的 `sha-<7 位提交>` 清单补标签，不重新构建。
+- `package` 在 `publish` 之后读取该提交 `ghcr.io/tsic404/kos-dashboard-controller:sha-<7 位提交>` 的清单 digest，以 `CONTROLLER_IMAGE=ghcr.io/tsic404/kos-dashboard-controller@sha256:<digest>` 执行 `make package`，核对包内 `manifest.json` 的控制器 `runtime.image` 等于该引用，并把 `dist/` 作为 `kos-dashboard-release-package` 构建产物上传。步骤摘要列出控制器镜像与包 digest。
+
+控制器镜像首次由 CI 推送后，按 kosd 的[发布页](https://github.com/tsic404/kosd/blob/main/docs/release.md)把该 GHCR 包设为公开，否则集群拉取失败。
+
+本地手工发行时，控制器后端镜像由 `Dockerfile.controller` 构建，推送到集群可拉取的仓库后取得 digest：
 
 ```sh
 docker build -f Dockerfile.controller -t <registry>/kos-dashboard-controller:<tag> .
