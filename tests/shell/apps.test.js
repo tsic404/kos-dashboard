@@ -42,8 +42,19 @@ test("入口 origin 只在入口是绝对地址时给出", () => {
 
 test("图标必须与入口同源，跨源或无效地址不加载", () => {
   const app = { entry: "https://files.apps.example.test/app/", icon: "icon.png" };
-  assert.equal(iconURL(app), "https://files.apps.example.test/app/icon.png");
+  assert.equal(iconURL(app), "https://files.apps.example.test/icon.png", "包图标从应用 origin 根解析");
+  assert.equal(
+    iconURL({ entry: "https://app-center.kos.tsic.top/assets/index.html", icon: "assets/icon.svg" }),
+    "https://app-center.kos.tsic.top/assets/icon.svg",
+    "入口在 /assets/ 下时不产生 /assets/assets/",
+  );
+  assert.equal(
+    iconURL({ entry: "https://files.apps.example.test/index.html", icon: "https://files.apps.example.test/assets/icon.svg" }),
+    "https://files.apps.example.test/assets/icon.svg",
+    "同源绝对图标保持原地址",
+  );
   assert.equal(iconURL({ ...app, icon: "https://other.example.test/icon.png" }), "");
+  assert.equal(iconURL({ ...app, icon: "//other.example.test/icon.png" }), "");
   assert.equal(iconURL({ ...app, icon: "" }), "");
   assert.equal(iconURL({ ...app, entry: "/relative", icon: "icon.png" }), "");
   assert.equal(iconURL(null), "");

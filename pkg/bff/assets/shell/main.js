@@ -28,12 +28,29 @@ layer.addEventListener("change", (event) => app.handleChange(event));
 root.addEventListener("input", (event) => {
   const search = event.target && event.target.closest ? event.target.closest("[data-launcher-search]") : null;
   if (search) app.searchLauncher(search.value);
+  app.handleInput(event);
 });
 root.addEventListener("submit", (event) => {
-  const form = event.target.closest('[data-form="login"]');
+  const form = event.target && event.target.closest ? event.target.closest("form") : null;
   if (!form) return;
-  event.preventDefault();
-  app.login(form.elements.username.value, form.elements.password.value);
+  if (form.getAttribute("data-form") === "login") {
+    event.preventDefault();
+    app.login(form.elements.username.value, form.elements.password.value);
+    return;
+  }
+  if (form.getAttribute("data-form") === "change-password") {
+    event.preventDefault();
+    app.changePassword(
+      form.elements.currentPassword.value,
+      form.elements.newPassword.value,
+      form.elements.confirmPassword.value,
+    );
+    return;
+  }
+  if (form.hasAttribute("data-install-form")) {
+    event.preventDefault();
+    app.submitInstallForm(form);
+  }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") app.closeOverlays();

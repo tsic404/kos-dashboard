@@ -365,6 +365,69 @@ export function instanceRow({
   return row;
 }
 
+// catalogueEntry is one app-center catalogue entry as the page projection
+// serves it: identity, version, package digest, dependencies, permissions and
+// the config structure the shell lays out as the install form (APPSTORE-C-24,
+// APPSTORE-C-31, APPSTORE-C-77, APPSTORE-C-83).
+export function catalogueEntry({
+  source = "kos-appstore",
+  id = "whoami",
+  name = "Whoami",
+  description = "请求回显服务",
+  icon = "whoami",
+  version = "1.10.0",
+  digest = "sha256:ff2fde9f7d1fef5c5768a79da8c62a3beffb1b6ee077675b530c5718e4139b67",
+  definition = "whoami",
+  installable = true,
+  reason = "",
+  config = [
+    {
+      name: "replicas",
+      description: "Number of echo server replicas.",
+      type: "integer",
+      control: "number",
+      default: "1",
+      minimum: "1",
+      maximum: "3",
+    },
+    {
+      name: "image",
+      description: "Container image to run.",
+      type: "string",
+      control: "text",
+      default: "traefik/whoami:v1.10",
+    },
+    {
+      name: "verbose",
+      description: "Echo the full request.",
+      type: "boolean",
+      control: "switch",
+      default: "false",
+    },
+  ],
+  permissions = [],
+  dependencies = [],
+  missing = [],
+} = {}) {
+  const entry = {
+    source,
+    id,
+    name,
+    description,
+    icon,
+    version,
+    digest,
+    definition,
+    installable,
+    config,
+    permissions,
+  };
+  if (reason) entry.reason = reason;
+  if (Array.isArray(dependencies) && dependencies.length > 0) entry.dependencies = dependencies;
+  if (Array.isArray(missing) && missing.length > 0) entry.missing = missing;
+  return entry;
+}
+
 // installedPage is the app-center page projection: the actions the read admits
 // and the installed item judged row by row. rows=null omits the row collection,
 // which is how a zero-row read keeps the row semantics; itemReason states why
@@ -481,7 +544,7 @@ export function uninstallChanges({
 // installed instances and upgrade paths. Zero-length lists keep their row
 // semantics so the shell shows the product empty states (APPSTORE-C-84).
 export function appCenterPage({
-  entries = [{ name: "notes", version: "2.0.0", digest: "sha256:notes-two" }],
+  entries = [catalogueEntry()],
   installedRows = [instanceRow()],
   upgradesRows = [],
   actions = installedActions,
