@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/tsic404/kosd/pkg/extension"
-	"github.com/tsic404/kosd/tests/acceptance/harness"
+	"github.com/tsic404/kosd/tests/integration/harness"
 
 	"github.com/tsic404/kos-dashboard/pkg/apphost"
 	"github.com/tsic404/kos-dashboard/pkg/dock"

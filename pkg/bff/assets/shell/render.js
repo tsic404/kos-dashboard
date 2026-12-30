@@ -8,6 +8,13 @@ import { renderDock } from "./dock.js";
 import { renderLauncher } from "./launcher.js";
 import { renderTaskbar } from "./windowbar.js";
 import { DESKTOP_PAGE_ID, pagesOf } from "./registry.js";
+import {
+  renderLegacyPanel,
+  renderLegacyProbe,
+  uninstallBlockedReason,
+  uninstallHasLegacyBlocker,
+  uninstallOutcomeBlocked,
+} from "./legacyremoval.js";
 
 const SOURCE_LABELS = {
   object: "对象源",
@@ -54,7 +61,7 @@ export function roleAllows(sessionRole, requiredRole) {
 // declared, the session's role, whether the page is read-only, the action being
 // submitted right now, the row whose history is being read and the row whose
 // preflight is open.
-function accessOf(page, session, pending = "", changes = null, preflight = null) {
+function accessOf(page, session, pending = "", changes = null, preflight = null, extras = null) {
   return {
     pageId: page && page.id ? page.id : "",
     actions: Array.isArray(page.actions) ? page.actions : [],
@@ -64,6 +71,7 @@ function accessOf(page, session, pending = "", changes = null, preflight = null)
     busy: Boolean(pending),
     changes: changes || null,
     preflight: preflight || null,
+    extras: extras || {},
   };
 }
 
@@ -207,6 +215,7 @@ function renderDesktop(state, pages) {
   <section class="desktop-shortcuts" aria-label="桌面快捷方式">
     <h1 class="sr-only">KOS 桌面</h1>
     <div class="desktop-icons">${tiles || `<p class="empty">${EMPTY}</p>`}</div>
+    ${renderLegacyPanel(state.legacy)}
   </section>
   <div class="brand-stamp" aria-hidden="true"><b>KOS ORBIT</b><span>KOS 桌面</span></div>
   ${state.error ? `<div class="desktop-error">${renderFailure(state.error)}</div>` : ""}
@@ -261,7 +270,7 @@ function renderPageSurface(state, pages) {
   const isListed = pages.some((entry) => entry.id === pageId);
   const pendingKey = state.pending && state.pending.pageId === pageId ? state.pending.key : "";
   let body = "";
-  if (page) body = renderPage(page, session, pendingKey, state.changes, state.preflight);
+  if (page) body = renderPage(page, session, pendingKey, state.changes, state.preflight, pageExtras(state));
   else if (!error) body = isListed ? `<p class="loading" data-state="loading">正在读取页面…</p>` : renderNoPages();
   const content =
     (state.answer ? renderActionAnswer(state.answer) : "") + (error ? renderFailure(error) : "") + body;
@@ -275,6 +284,16 @@ function renderPageSurface(state, pages) {
   </header>
   <div class="page-area">${content}</div>
 </main>`;
+}
+
+// pageExtras carries the anonymous-removal surfaces the page surface renders
+// beside its own rows (DASH-C-86, DASH-C-88).
+function pageExtras(state) {
+  return {
+    targetLegacy: state.targetLegacy || null,
+    blockedLegacy: state.blockedLegacy || {},
+    uninstallNotice: state.uninstallNotice || {},
+  };
 }
 
 // itemValue reads one display item's value out of a page projection.
@@ -390,9 +409,14 @@ function renderNoPages() {
 // renderPage renders one page: its declared items with their sources, its
 // read-only notice and the banner the shell shows above it. Only actions the
 // session role may submit get an entry (KOSD-C-59).
-export function renderPage(page, session, pending = "", changes = null, preflight = null) {
-  const access = accessOf(page, session, pending, changes, preflight);
+export function renderPage(page, session, pending = "", changes = null, preflight = null, extras = null) {
+  const access = accessOf(page, session, pending, changes, preflight, extras);
   const items = (page.items || []).map((item) => renderItem(item, access)).join("");
+  const targetLegacy =
+    access.extras.targetLegacy && access.extras.targetLegacy.scope === "target" &&
+    access.extras.targetLegacy.source === "outcome"
+      ? renderLegacyPanel(access.extras.targetLegacy)
+      : "";
   const sources = Array.isArray(page.sources) ? page.sources : [];
   const declared = [
     page.requiredRole
@@ -412,6 +436,7 @@ export function renderPage(page, session, pending = "", changes = null, prefligh
   </header>
   ${renderBanner(page.banner)}
   ${page.readOnly ? `<p class="readonly" data-readonly="true">只读：${escapeHtml(page.readOnlyReason || "该页面不提供修改入口")}</p>` : ""}
+  ${targetLegacy}
   <div class="items">${items || `<p class="empty">${EMPTY}</p>`}</div>
   ${renderStandalonePreflight(page, access)}
 </article>`;
@@ -663,10 +688,10 @@ function renderRow(item, row, index, access) {
     : "";
   return `<li class="row" data-row="${escapeHtml(rowKey)}" data-writable="${Boolean(row && row.writable)}">
   ${renderRowValue(value)}
-  ${renderRowOutcome(value)}
+  ${renderRowOutcome(value, rowKey, access)}
   ${controls}
   ${reason}
-  ${preflight ? renderPreflight(preflight, value, preflightAccessOf(preflight, row, access)) : ""}
+  ${preflight ? renderPreflight(preflight, value, preflightAccessOf(preflight, row, access), access.extras) : ""}
   ${renderRowHistory(item, index, identity, access)}
 </li>`;
 }
@@ -794,14 +819,14 @@ function renderStandalonePreflight(page, access) {
   const preflight = access && access.preflight;
   if (!preflight || !preflight.accepted) return "";
   if (pageHasPreflightRow(page, preflight)) return "";
-  return `<div class="preflight-standalone">${renderPreflight(preflight, preflight.value || {}, { writable: false, canConfirm: false, reason: "" })}</div>`;
+  return `<div class="preflight-standalone">${renderPreflight(preflight, preflight.value || {}, { writable: false, canConfirm: false, reason: "" }, access.extras)}</div>`;
 }
 
 // renderPreflight renders the preview the row asked for, its refusal or
 // failure, and the confirm/cancel controls (APPSTORE-C-84, KOSD-C-120,
 // KOSD-C-122). The plan is rendered from the control plane's answer; the shell
 // never supplies a target or a resource version of its own.
-function renderPreflight(preflight, value, rowAccess = { writable: false, canConfirm: false, reason: "" }) {
+function renderPreflight(preflight, value, rowAccess = { writable: false, canConfirm: false, reason: "" }, extras = null) {
   const label = PREFLIGHT_LABELS[preflight.kind] || "操作";
   const identity = preflight.identity || { name: "", namespace: "" };
   const scope = [identity.namespace, identity.name].filter(Boolean).join("/");
@@ -811,7 +836,15 @@ function renderPreflight(preflight, value, rowAccess = { writable: false, canCon
   const canConfirm = access.canConfirm;
   const readonly = renderPreflightReadonly(access);
   let body = "";
-  if (preflight.pending) {
+  const targetLegacy = extras && extras.targetLegacy && extras.targetLegacy.scope === "target" &&
+    extras.targetLegacy.source === "preflight" && extras.targetLegacy.key === preflight.key
+    ? extras.targetLegacy
+    : null;
+  if (preflight.legacyOpen && targetLegacy) {
+    // The selected instance's own removal panel replaces the plan while it is
+    // open; returning re-reads the preflight (DASH-C-84, DASH-C-88).
+    body = renderLegacyPanel(targetLegacy);
+  } else if (preflight.pending) {
     body = `<p class="preflight-state" data-preflight-state="loading">正在读取${escapeHtml(label)}预检…</p>${readonly}${renderPreflightActions(preflight, label, { pending: true, canConfirm })}`;
   } else if (preflight.failure) {
     body = `${renderPreflightFailure(preflight.failure, preflight, label, canConfirm)}${readonly}${renderPreflightActions(preflight, label, { pending: true, canConfirm })}`;
@@ -880,7 +913,9 @@ function renderPreflightAnswer(preflight, value, label, rowAccess = { canConfirm
   const planHTML = preflight.kind === "rollback"
     ? renderRollbackPlan(plan, value, refusal)
     : renderUninstallPlan(plan);
-  const blocked = preflight.kind === "uninstall" && Array.isArray(plan.blocked) && plan.blocked.length > 0;
+  const blockedReason = preflight.kind === "uninstall" ? uninstallBlockedReason(answer) : "";
+  const blocked = preflight.kind === "uninstall" &&
+    ((Array.isArray(plan.blocked) && plan.blocked.length > 0) || blockedReason !== "");
   const missing = preflight.kind === "rollback"
     ? !(plan.target && typeof plan.target === "object" && plan.target.renderDigest && plan.baseline)
     : !(typeof plan.resourceVersion === "string" && plan.resourceVersion !== "");
@@ -892,6 +927,15 @@ function renderPreflightAnswer(preflight, value, label, rowAccess = { canConfirm
         ? "预检缺少确认所需的摘要或对象版本，请重新预检"
         : "";
   const provenance = renderPreflightProvenance(preflight);
+  const successNotice = preflight.successNotice
+    ? `<div class="notice done" data-preflight-notice="succeeded">${escapeHtml(preflight.successNotice)}</div>`
+    : "";
+  const blockedMessage = blockedReason && blockedReason !== "存在未完成项"
+    ? `<p class="reason" data-preflight-blocked-message="true">${escapeHtml(blockedReason)}</p>`
+    : "";
+  const legacyProbe = preflight.kind === "uninstall" && uninstallHasLegacyBlocker(answer)
+    ? renderLegacyProbe(preflight.legacy, { scope: "preflight" })
+    : "";
   const confirmFailure = preflight.confirmFailure ? renderConfirmFailure(preflight.confirmFailure) : "";
   const accepted = preflight.accepted ? renderPreflightAccepted(preflight.accepted) : "";
   const result = preflight.result ? renderPreflightResult(preflight.result, preflight) : "";
@@ -901,7 +945,7 @@ function renderPreflightAnswer(preflight, value, label, rowAccess = { canConfirm
     cannotConfirm: Boolean(refusal || blocked || missing),
     blockMessage,
   });
-  return `${planHTML}${provenance}${confirmFailure}${accepted}${result}${readonly}${actions}`;
+  return `${successNotice}${planHTML}${blockedMessage}${legacyProbe}${provenance}${confirmFailure}${accepted}${result}${readonly}${actions}`;
 }
 
 // renderPreflightActions renders cancel and, until an acceptance exists, the
@@ -1159,10 +1203,12 @@ function renderPreflightWarnings(warnings) {
 // renderRowOutcome renders the rollback and uninstall states the page read
 // back after a confirmation, keeping acceptance, progress and the terminal
 // state distinct (KOSD-C-120, KOSD-C-122).
-function renderRowOutcome(value) {
+function renderRowOutcome(value, rowKey = "", access = null) {
   const parts = [];
   if (value && value.rollback && typeof value.rollback === "object") parts.push(renderRollbackOutcome(value.rollback));
-  if (value && value.uninstall && typeof value.uninstall === "object") parts.push(renderUninstallOutcome(value.uninstall));
+  if (value && value.uninstall && typeof value.uninstall === "object") {
+    parts.push(renderUninstallOutcome(value, rowKey, access));
+  }
   return parts.join("");
 }
 
@@ -1197,19 +1243,33 @@ function renderRollbackOutcome(rollback) {
 
 // renderUninstallOutcome renders an uninstall still in progress or blocked:
 // a block lists the unfinished items and never claims success (KOSD-C-122).
-function renderUninstallOutcome(uninstall) {
+function renderUninstallOutcome(value, rowKey = "", access = null) {
+  const uninstall = value && value.uninstall && typeof value.uninstall === "object" ? value.uninstall : {};
   const blocked = Array.isArray(uninstall.blocked) ? uninstall.blocked : [];
   const stalled = Boolean(uninstall.stalled);
   const since = uninstall.blockedSince ? formatTime(uninstall.blockedSince) : "";
-  const state = blocked.length > 0 ? "blocked" : "accepted";
-  const title = blocked.length > 0 ? "卸载阻塞，尚未完成" : "卸载已受理，等待完成";
+  const projection = uninstallOutcomeBlocked(value);
+  const state = projection.blocked ? "blocked" : "accepted";
+  const title = projection.blocked ? "卸载阻塞，尚未完成" : "卸载已受理，等待完成";
   const details = [];
   if (blocked.length > 0) details.push(`未完成项：${blocked.map(objectLabel).join("、")}`);
+  if (projection.reason) details.push(projection.reason);
   if (since) details.push(`阻塞始于 ${since}`);
   if (stalled) details.push("已超过等待窗口");
+  const extras = access && access.extras ? access.extras : {};
+  const storedNotice = rowKey && extras.uninstallNotice ? extras.uninstallNotice[rowKey] : "";
+  const notice = storedNotice && typeof storedNotice === "object" && storedNotice.message
+    ? (String(storedNotice.rowUid || "") === String((value && value.uid) || "") ? storedNotice.message : "")
+    : typeof storedNotice === "string" ? storedNotice : "";
+  const probe = rowKey && extras.blockedLegacy ? extras.blockedLegacy[rowKey] : null;
+  const manage = projection.blocked
+    ? renderLegacyProbe(probe, { scope: "outcome", row: rowKey })
+    : "";
   return `<section class="outcome" data-outcome="uninstall" data-outcome-state="${state}">
   <h3>${escapeHtml(title)}</h3>
   ${details.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}
+  ${notice ? `<p class="notice done" data-outcome-notice="succeeded">${escapeHtml(notice)}</p>` : ""}
+  ${manage}
 </section>`;
 }
 

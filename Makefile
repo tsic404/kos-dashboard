@@ -11,6 +11,7 @@ SHELL := /bin/sh
 GO ?= go
 JS ?= node
 ARTIFACT_DIR ?= dist
+CONTROLLER_IMAGE ?=
 ENVTEST_K8S_VERSION ?= 1.37.0
 ENVTEST_ASSETS ?= $(CURDIR)/bin/envtest
 # The release publishes one sha512 sidecar per archive; hosts without coreutils
@@ -32,9 +33,11 @@ build:
 	$(GO) build ./...
 
 # package writes the extension package, its digest sidecar and the system
-# component object that installs it (KOSD-C-17).
+# component object that installs it (KOSD-C-17). A release passes the
+# digest-pinned controller image through CONTROLLER_IMAGE; an empty value packs
+# a package that declares no controller runtime.
 package:
-	$(GO) run ./cmd/package -output $(ARTIFACT_DIR)
+	$(GO) run ./cmd/package -output $(ARTIFACT_DIR) -controller-image "$(CONTROLLER_IMAGE)"
 
 verify: fmt-check vet
 

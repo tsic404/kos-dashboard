@@ -28,6 +28,23 @@ import { DESKTOP_PAGE_ID, findPage, firstPage, sourceOf } from "./registry.js";
 import { createWindowSession, emptySession, windowById, windowsOf as windowSet } from "./windows.js";
 import { createWindowLayer } from "./windowlayer.js";
 import { createAppHost } from "./apphost.js";
+import {
+  LEGACY_ERROR,
+  LEGACY_EXCHANGE_PATH,
+  LEGACY_REQUESTS_PATH,
+  LEGACY_SELECTIONS_PATH,
+  legacyFailureKind,
+  legacyFailureMessage,
+  legacyRequestId,
+  legacyResultPath,
+  legacySelectionsOf,
+  legacySubmitSideEffectsUnknown,
+  legacyTerminalFailed,
+  legacyUnavailableMessage,
+  newLegacyPanel,
+  uninstallHasLegacyBlocker,
+  uninstallOutcomeBlocked,
+} from "./legacyremoval.js";
 
 // NOTIFICATIONS_ITEM is the desktop item the event stream refreshes.
 const NOTIFICATIONS_ITEM = "notifications";
@@ -57,6 +74,9 @@ export function createApp({
   // preflightPollMs bounds how long an accepted preflight waits for the next
   // browser event before it reads its result again.
   preflightPollMs = 2000,
+  // legacyPollMs bounds how long an accepted anonymous removal waits before it
+  // reads the original request id again (KOSD-C-134).
+  legacyPollMs = 2000,
   // liveness overrides the frame host's wait for the handshake and for the
   // application's next `alive`; the defaults are the contract's own (DASH-C-74).
   liveness = {},
@@ -119,6 +139,15 @@ export function createApp({
     // the row it belongs to, and the acceptance the confirm control produced
     // (APPSTORE-C-84, KOSD-C-120, KOSD-C-122).
     preflight: null,
+    // legacy is the desktop's own anonymous-removal management area: the
+    // approved selections without an application context (DASH-C-84,
+    // DASH-C-86). targetLegacy is the panel opened for one selected blocked
+    // instance; blockedLegacy holds the per-row probe results and
+    // uninstallNotice the post-removal confirmation (DASH-C-88).
+    legacy: null,
+    targetLegacy: null,
+    blockedLegacy: {},
+    uninstallNotice: {},
     // The tray's panel, its last read of the notification centre and the
     // appearance the browser shows (DASH-C-79, DASH-C-81).
     trayOpen: false,
@@ -169,6 +198,7 @@ export function createApp({
   let pendingLayout = null;
   let isWritingLayout = false;
   let preflightPoll = null;
+  let legacyPoll = null;
   // sessionEpoch changes whenever the session ends, so a write started for one
   // session cannot settle the next session's layout state.
   let sessionEpoch = 0;
@@ -193,7 +223,11 @@ export function createApp({
     }
     state.recent = readRecent(storage, recentStore());
     root.innerHTML = renderShell(state);
-    if (focusSelector) {
+    if (state.focusSelector && typeof root.querySelector === "function") {
+      const wanted = root.querySelector(state.focusSelector);
+      state.focusSelector = "";
+      if (wanted && typeof wanted.focus === "function") wanted.focus();
+    } else if (focusSelector) {
       const entry = root.querySelector(focusSelector);
       if (entry && typeof entry.focus === "function") entry.focus();
     }
@@ -294,7 +328,13 @@ export function createApp({
     state.answer = null;
     state.changes = null;
     state.preflight = null;
+    detachLegacySurfaces();
+    state.legacy = null;
+    state.targetLegacy = null;
+    state.blockedLegacy = {};
+    state.uninstallNotice = {};
     clearPreflightPoll();
+    clearLegacyPoll();
     if (!findPage(state.registry, pageId)) {
       state.error = pageNotFound();
       render();
@@ -309,6 +349,8 @@ export function createApp({
       if (failure.status === 401) forgetSession();
     }
     render();
+    if (pageId === DESKTOP_PAGE_ID) void loadDesktopLegacy();
+    else if (state.page) syncBlockedOutcomeProbes(state.page);
   }
 
   // readPage reads one page projection. The control plane serves it already
@@ -363,7 +405,14 @@ export function createApp({
     state.answer = null;
     state.changes = null;
     state.preflight = null;
+    detachLegacySurfaces();
+    state.legacy = null;
+    state.targetLegacy = null;
+    state.blockedLegacy = {};
+    state.uninstallNotice = {};
+    state.focusSelector = "";
     clearPreflightPoll();
+    clearLegacyPoll();
     state.trayOpen = false;
     state.trayCenter = null;
     state.trayError = null;
@@ -1237,7 +1286,21 @@ export function createApp({
       render();
       return;
     }
-    if (state.trayOpen) closeTray();
+    if (state.trayOpen) {
+      closeTray();
+      return;
+    }
+    if (state.targetLegacy && !state.targetLegacy.busy) {
+      if (state.targetLegacy.requestId) return;
+      if (state.targetLegacy.choiceIndex >= 0) void cancelLegacyChoice("target");
+      else void closeLegacyTarget();
+      return;
+    }
+    if (state.legacy && !state.legacy.busy) {
+      if (state.legacy.requestId) return;
+      if (state.legacy.choiceIndex >= 0) void cancelLegacyChoice("desktop");
+      else if (state.legacy.expanded && state.legacy.phase === "ready") toggleLegacyPanel("desktop");
+    }
   }
 
   // submitAction submits one action the page declares. The entry, not the
@@ -1433,6 +1496,9 @@ export function createApp({
     const current = state.preflight;
     if (current && current.pending && current.pageId === page.id && current.key === key) return;
     clearPreflightPoll();
+    clearLegacyPoll();
+    if (state.targetLegacy) state.targetLegacy.ticket = {};
+    state.targetLegacy = null;
     const preflight = {
       key,
       rowKey,
@@ -1452,6 +1518,10 @@ export function createApp({
       accepted: null,
       result: null,
       baseline: null,
+      legacy: null,
+      legacyTicket: {},
+      legacyOpen: false,
+      successNotice: "",
       provenance: { state: "reading", failure: null },
     };
     state.preflight = preflight;
@@ -1525,6 +1595,7 @@ export function createApp({
       preflight.baseline = baseline.ids;
       preflight.uid = uid.uid;
       preflight.provenance = { state: "ready", failure: null };
+      if (preflight.kind === "uninstall") void probePreflightLegacy(preflight);
     }
     render();
     return undefined;
@@ -1533,6 +1604,13 @@ export function createApp({
   // loadPreflight sends the preflight request and stores its plan or refusal.
   async function loadPreflight(preflight) {
     const epoch = sessionEpoch;
+    preflight.legacy = null;
+    preflight.legacyTicket = {};
+    preflight.legacyOpen = false;
+    if (state.targetLegacy && state.targetLegacy.source === "preflight" && state.targetLegacy.key === preflight.key) {
+      state.targetLegacy.ticket = {};
+      state.targetLegacy = null;
+    }
     try {
       const answer = await api.write("POST", preflight.path);
       if (state.preflight !== preflight || sessionEpoch !== epoch) return;
@@ -1543,6 +1621,9 @@ export function createApp({
         return;
       }
       preflight.provenance = { state: "ready", failure: null };
+      render();
+      if (preflight.kind === "uninstall") void probePreflightLegacy(preflight);
+      return;
     } catch (failure) {
       if (sessionEpoch !== epoch || state.preflight !== preflight) return;
       preflight.pending = false;
@@ -1562,6 +1643,9 @@ export function createApp({
     const current = state.preflight;
     if (!current || current.key !== key || current.pending) return undefined;
     clearPreflightPoll();
+    clearLegacyPoll();
+    if (state.targetLegacy) state.targetLegacy.ticket = {};
+    state.targetLegacy = null;
     const next = {
       ...current,
       ticket: {},
@@ -1573,6 +1657,10 @@ export function createApp({
       accepted: null,
       result: null,
       baseline: null,
+      legacy: null,
+      legacyTicket: {},
+      legacyOpen: false,
+      successNotice: "",
       provenance: { state: "reading", failure: null },
     };
     state.preflight = next;
@@ -1586,9 +1674,830 @@ export function createApp({
     const current = state.preflight;
     if (!current || current.key !== key || current.confirming) return undefined;
     clearPreflightPoll();
+    clearLegacyPoll();
+    if (state.targetLegacy && state.targetLegacy.source === "preflight" && state.targetLegacy.key === key) {
+      state.targetLegacy.ticket = {};
+      state.targetLegacy = null;
+    }
     state.preflight = null;
     render();
     return undefined;
+  }
+
+  // legacySurface resolves one anonymous-removal surface by the marker its
+  // controls carry: the desktop management area or the selected instance.
+  function legacySurface(scope) {
+    if (scope === "desktop") return state.legacy;
+    if (scope === "target") return state.targetLegacy;
+    return null;
+  }
+
+  // detachLegacySurfaces invalidates in-flight responses for panels the next
+  // page or session no longer owns.
+  function detachLegacySurfaces() {
+    if (state.legacy) state.legacy.ticket = {};
+    if (state.targetLegacy) state.targetLegacy.ticket = {};
+  }
+
+  // canRemoveLegacy mirrors the desktop-entry writer rule: only an Owner who
+  // has finished any initial password change sees anonymous options
+  // (KOSD-C-59, DASH-C-84).
+  function canRemoveLegacy() {
+    return Boolean(state.session && state.session.role === "Owner" && !state.session.mustChangePassword);
+  }
+
+  // legacyBody builds the selection request body: no application context for
+  // the desktop aggregate, and the selected application's UID and version for
+  // the program-management entry (KOSD-C-133).
+  function legacyBody(application) {
+    if (!application || !application.uid || !application.resourceVersion) return {};
+    return { application: { uid: application.uid, resourceVersion: application.resourceVersion } };
+  }
+
+  function clearLegacyPoll() {
+    if (legacyPoll !== null) {
+      clearTimeout(legacyPoll);
+      legacyPoll = null;
+    }
+  }
+
+  // readLegacyApplication re-reads the selected instance identity. Selection
+  // tokens and handles bind to the application UID and version, so a target
+  // re-read after a change must use the current pair (DASH-C-84, KOSD-C-133).
+  async function readLegacyApplication(identity) {
+    const name = identity && typeof identity.name === "string" ? identity.name : "";
+    const namespace = identity && typeof identity.namespace === "string" ? identity.namespace : "";
+    if (name === "" || namespace === "") return null;
+    const answer = await api.get(
+      `/api/v1/resources/Application/${encodeURIComponent(name)}?namespace=${encodeURIComponent(namespace)}`,
+    );
+    const metadata = answer && answer.object && answer.object.metadata ? answer.object.metadata : {};
+    const uid = typeof metadata.uid === "string" ? metadata.uid : "";
+    const resourceVersion = typeof metadata.resourceVersion === "string" ? metadata.resourceVersion : "";
+    if (uid === "" || resourceVersion === "") return null;
+    return { uid, resourceVersion, namespace, name };
+  }
+
+  // focusLegacyAfterRead returns focus to the first available choice, the
+  // management trigger, or the desktop grid when the last item is gone.
+  function focusLegacyAfterRead(surface, focus) {
+    if (!focus || !surface) return;
+    if (surface.phase !== "ready") {
+      state.focusSelector = `[data-legacy-retry="${surface.scope}"]`;
+      return;
+    }
+    if (surface.scope === "target") {
+      state.focusSelector = surface.selections.length > 0
+        ? `[data-legacy-choice="target"][data-legacy-index="0"]`
+        : `[data-legacy-back="target"]`;
+      return;
+    }
+    if (surface.selections.length === 0) {
+      state.focusSelector = ".desktop-icons button";
+    } else if (surface.expanded) {
+      state.focusSelector = `[data-legacy-choice="desktop"][data-legacy-index="0"]`;
+    } else {
+      state.focusSelector = `[data-legacy-toggle="desktop"]`;
+    }
+  }
+
+  // readLegacySelections reads the approved selections for one surface in the
+  // trusted entry's order. It never invents an option or consumes a token.
+  async function readLegacySelections(surface, { showLoading = true, keepNotice = false, focus = false } = {}) {
+    if (!surface || surface.busy) return;
+    const ticket = {};
+    surface.ticket = ticket;
+    if (showLoading) {
+      surface.phase = "loading";
+      surface.failure = null;
+      surface.message = "";
+      surface.selections = [];
+      surface.choiceIndex = -1;
+      surface.handle = "";
+      surface.requestId = "";
+      surface.result = null;
+      surface.resume = "";
+    }
+    if (!keepNotice) surface.notice = "";
+    render();
+    if (surface.scope === "target") {
+      let application = null;
+      try {
+        application = await readLegacyApplication(surface.identity);
+      } catch (failure) {
+        if (surface.ticket !== ticket) return;
+        if (failure && failure.status === 401) {
+          forgetSession();
+          render();
+          return;
+        }
+        const kind = legacyFailureKind(failure);
+        surface.phase = kind === "unavailable" ? "unavailable" : kind === "denied" ? "denied" : "failed";
+        surface.failure = failure;
+        surface.message = legacyFailureMessage(failure, "无法核对所选实例，暂时不能管理本人快捷方式。");
+        surface.selections = [];
+        surface.choiceIndex = -1;
+        surface.handle = "";
+        surface.requestId = "";
+        surface.result = null;
+        surface.busy = "";
+        surface.resume = "";
+        focusLegacyAfterRead(surface, focus);
+        render();
+        return;
+      }
+      if (surface.ticket !== ticket) return;
+      if (!application) {
+        surface.phase = "failed";
+        surface.failure = null;
+        surface.message = "无法核对所选实例，暂时不能管理本人快捷方式。";
+        surface.selections = [];
+        surface.choiceIndex = -1;
+        surface.handle = "";
+        surface.requestId = "";
+        surface.result = null;
+        surface.busy = "";
+        surface.resume = "";
+        focusLegacyAfterRead(surface, focus);
+        render();
+        return;
+      }
+      surface.application = application;
+    }
+    let answer = null;
+    try {
+      answer = await api.write("POST", LEGACY_SELECTIONS_PATH, legacyBody(surface.application));
+    } catch (failure) {
+      if (surface.ticket !== ticket) return;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      const kind = legacyFailureKind(failure);
+      surface.phase = kind === "unavailable" ? "unavailable" : kind === "denied" ? "denied" : "failed";
+      surface.failure = failure;
+      surface.message = legacyFailureMessage(failure, "无法读取本人快捷方式。");
+      surface.selections = [];
+      surface.choiceIndex = -1;
+      surface.handle = "";
+      surface.requestId = "";
+      surface.result = null;
+      surface.busy = "";
+      surface.resume = "";
+      focusLegacyAfterRead(surface, focus);
+      render();
+      return;
+    }
+    if (surface.ticket !== ticket) return;
+    surface.phase = "ready";
+    surface.failure = null;
+    surface.message = "";
+    surface.selections = legacySelectionsOf(answer);
+    surface.choiceIndex = -1;
+    surface.handle = "";
+    surface.requestId = "";
+    surface.result = null;
+    surface.busy = "";
+    surface.resume = "";
+    focusLegacyAfterRead(surface, focus);
+    render();
+  }
+
+  // loadDesktopLegacy refreshes the desktop's own management area when the
+  // desktop surface is entered (DASH-C-84).
+  async function loadDesktopLegacy() {
+    if (!canRemoveLegacy()) {
+      state.legacy = null;
+      render();
+      return;
+    }
+    if (!state.legacy) state.legacy = newLegacyPanel({ scope: "desktop" });
+    state.legacy.expanded = false;
+    await readLegacySelections(state.legacy, { showLoading: true });
+  }
+
+  function toggleLegacyPanel(scope) {
+    const surface = legacySurface(scope);
+    if (!surface || scope !== "desktop" || surface.phase !== "ready" || surface.busy || surface.choiceIndex >= 0) {
+      return undefined;
+    }
+    surface.expanded = !surface.expanded;
+    state.focusSelector = surface.expanded
+      ? `[data-legacy-choice="desktop"][data-legacy-index="0"]`
+      : `[data-legacy-toggle="desktop"]`;
+    render();
+    return undefined;
+  }
+
+  // chooseLegacyOption exchanges the explicitly chosen option for one handle.
+  // Nothing is exchanged merely by opening the management area (DASH-C-88).
+  function chooseLegacyOption(scope, index) {
+    const surface = legacySurface(scope);
+    if (!surface || surface.phase !== "ready" || surface.busy) return undefined;
+    return exchangeLegacySelection(surface, index);
+  }
+
+  async function exchangeLegacySelection(surface, index) {
+    if (!surface || surface.busy) return;
+    if (!Number.isInteger(index) || index < 0 || index >= surface.selections.length) return;
+    const token = surface.selections[index];
+    if (typeof token !== "string" || token === "") return;
+    const ticket = {};
+    surface.ticket = ticket;
+    surface.choiceIndex = index;
+    surface.handle = "";
+    surface.requestId = "";
+    surface.result = null;
+    surface.busy = "exchange";
+    surface.notice = "";
+    surface.message = "";
+    surface.failure = null;
+    surface.resume = "";
+    state.focusSelector = `[data-legacy-cancel="${surface.scope}"]`;
+    render();
+    let answer = null;
+    try {
+      answer = await api.write("POST", LEGACY_EXCHANGE_PATH, { selectionToken: token });
+    } catch (failure) {
+      if (surface.ticket !== ticket) return;
+      applyLegacyOperationFailure(surface, failure, "exchange");
+      render();
+      return;
+    }
+    if (surface.ticket !== ticket) return;
+    const handle = answer && typeof answer.legacyRemovalHandle === "string" ? answer.legacyRemovalHandle : "";
+    surface.busy = "";
+    if (handle === "") {
+      surface.phase = "failed";
+      surface.message = "未能取得移除句柄。";
+      surface.choiceIndex = -1;
+      surface.resume = "";
+      render();
+      return;
+    }
+    surface.handle = handle;
+    state.focusSelector = `[data-legacy-cancel="${surface.scope}"]`;
+    render();
+  }
+
+  // cancelLegacyChoice abandons the selected option. The exchange consumed the
+  // selection token, so fresh options are read before another choice
+  // (DASH-C-86).
+  async function cancelLegacyChoice(scope) {
+    const surface = legacySurface(scope);
+    if (!surface || surface.choiceIndex < 0 || surface.busy) return undefined;
+    surface.choiceIndex = -1;
+    surface.handle = "";
+    surface.requestId = "";
+    surface.result = null;
+    surface.resume = "";
+    await readLegacySelections(surface, { showLoading: true, keepNotice: true, focus: true });
+    return undefined;
+  }
+
+  // confirmLegacyRemoval submits the handle only after an explicit
+  // confirmation. One confirmation keeps its original request id for retries
+  // (KOSD-C-133).
+  async function confirmLegacyRemoval(scope) {
+    const surface = legacySurface(scope);
+    if (!surface || surface.phase !== "ready" || surface.busy || surface.choiceIndex < 0 || !surface.handle) return;
+    if (!surface.requestId) surface.requestId = legacyRequestId();
+    await submitLegacyRequest(surface);
+  }
+
+  async function submitLegacyRequest(surface) {
+    if (!surface || !surface.handle || !surface.requestId) return;
+    const ticket = {};
+    surface.ticket = ticket;
+    surface.phase = "ready";
+    surface.busy = "submit";
+    surface.notice = "";
+    surface.message = "";
+    surface.failure = null;
+    render();
+    let result = null;
+    try {
+      result = await api.write("POST", LEGACY_REQUESTS_PATH, {
+        legacyRemovalHandle: surface.handle,
+        requestId: surface.requestId,
+      });
+    } catch (failure) {
+      if (surface.ticket !== ticket) return;
+      applyLegacyOperationFailure(surface, failure, "submit");
+      render();
+      return;
+    }
+    if (surface.ticket !== ticket) return;
+    surface.busy = "";
+    applyLegacyResult(surface, result);
+  }
+
+  // applyLegacyResult interprets one result object the trusted entry answered.
+  // Only `succeeded` reports the item removed; `accepted` and any unrecognised
+  // state keep reading the original request id (KOSD-C-134).
+  function applyLegacyResult(surface, result) {
+    if (!result || typeof result !== "object") {
+      surface.phase = "failed";
+      surface.busy = "";
+      surface.message = "移除结果无效。";
+      render();
+      return;
+    }
+    const stateName = typeof result.state === "string" ? result.state : "";
+    if (stateName === "succeeded") {
+      finishLegacySuccess(surface);
+      return;
+    }
+    if (stateName === "failed") {
+      const failure = legacyTerminalFailed(result);
+      surface.phase = "removed";
+      surface.message = failure.message;
+      surface.busy = "";
+      surface.choiceIndex = -1;
+      surface.handle = "";
+      surface.requestId = "";
+      surface.result = null;
+      surface.resume = "";
+      state.focusSelector = `[data-legacy-retry="${surface.scope}"]`;
+      render();
+      return;
+    }
+    surface.result = result;
+    surface.phase = "ready";
+    surface.busy = "result";
+    surface.resume = "";
+    render();
+    scheduleLegacyPoll(surface);
+  }
+
+  function finishLegacySuccess(surface) {
+    clearLegacyPoll();
+    surface.handle = "";
+    surface.requestId = "";
+    surface.result = null;
+    surface.busy = "";
+    surface.choiceIndex = -1;
+    surface.resume = "";
+    surface.notice = "succeeded";
+    surface.expanded = false;
+    surface.message = "";
+    if (surface.scope === "target") {
+      void finishTargetLegacySuccess(surface);
+      return;
+    }
+    surface.selections = [];
+    state.focusSelector = `[data-legacy-toggle="desktop"]`;
+    void readLegacySelections(surface, { showLoading: false, keepNotice: true, focus: true });
+  }
+
+  // applyLegacyOperationFailure maps one refusal to the recovery the public
+  // contract assigns it (KOSD-C-135, KOSD-C-138).
+  function applyLegacyOperationFailure(surface, failure, stage) {
+    if (failure && failure.status === 401) {
+      forgetSession();
+      render();
+      return;
+    }
+    surface.failure = failure;
+    surface.busy = "";
+    if (stage === "submit" && legacySubmitSideEffectsUnknown(failure)) {
+      // The trusted entry may already have accepted the submission; keep the
+      // original handle and request id so the browser can read back that id or
+      // retry the identical request (KOSD-C-134, KOSD-C-135).
+      surface.phase = "unknown";
+      surface.message = "请重新读取本次请求的结果。";
+      surface.resume = "submit";
+      state.focusSelector = `[data-legacy-retry-result="${surface.scope}"]`;
+      return;
+    }
+    const kind = legacyFailureKind(failure);
+    const code = failure && failure.code ? failure.code : "";
+    const message = legacyFailureMessage(failure, "");
+    switch (kind) {
+      case "unavailable":
+        surface.phase = "unavailable";
+        surface.message = legacyUnavailableMessage(code, failure, "快捷方式暂不可用。");
+        if (code === LEGACY_ERROR.cutoverPending || code === LEGACY_ERROR.sourceUnavailable) {
+          // The old options and confirmation are withdrawn; a retry only
+          // re-reads the original scope.
+          surface.selections = [];
+          surface.choiceIndex = -1;
+          surface.handle = "";
+          surface.requestId = "";
+          surface.result = null;
+          surface.resume = "";
+        } else {
+          // The credential was not consumed: retry the same step with it.
+          surface.resume = stage;
+        }
+        break;
+      case "target_changed":
+        surface.phase = "stale";
+        surface.selections = [];
+        surface.choiceIndex = -1;
+        surface.handle = "";
+        surface.requestId = "";
+        surface.result = null;
+        surface.resume = "";
+        break;
+      case "unknown":
+        surface.phase = "unknown";
+        surface.message = "请重新读取本次请求的结果。";
+        surface.resume = "submit";
+        break;
+      case "denied":
+        surface.phase = "denied";
+        surface.selections = [];
+        surface.choiceIndex = -1;
+        surface.handle = "";
+        surface.requestId = "";
+        surface.result = null;
+        surface.resume = "";
+        break;
+      default:
+        surface.phase = "failed";
+        surface.message = message || "移除请求失败。";
+        surface.selections = [];
+        surface.choiceIndex = -1;
+        surface.handle = "";
+        surface.requestId = "";
+        surface.result = null;
+        surface.resume = "";
+        break;
+    }
+    state.focusSelector = surface.phase === "unknown"
+      ? `[data-legacy-retry-result="${surface.scope}"]`
+      : `[data-legacy-retry="${surface.scope}"]`;
+  }
+
+  async function retryLegacy(scope) {
+    const surface = legacySurface(scope);
+    if (!surface || surface.busy) return;
+    if (surface.phase === "unavailable" && surface.resume === "exchange") {
+      surface.phase = "ready";
+      await exchangeLegacySelection(surface, surface.choiceIndex);
+      return;
+    }
+    if (surface.phase === "unavailable" && surface.resume === "submit") {
+      await retryLegacySubmit(scope);
+      return;
+    }
+    await readLegacySelections(surface, { showLoading: true, focus: true });
+  }
+
+  async function retryLegacySubmit(scope) {
+    const surface = legacySurface(scope);
+    if (!surface || surface.busy || !surface.requestId || !surface.handle) return;
+    surface.resume = "";
+    await submitLegacyRequest(surface);
+  }
+
+  async function retryLegacyResult(scope) {
+    const surface = legacySurface(scope);
+    if (!surface || surface.busy || !surface.requestId) return;
+    surface.resume = "";
+    await readLegacyResult(surface);
+  }
+
+  async function readLegacyResult(surface) {
+    if (!surface || !surface.requestId) return;
+    const ticket = {};
+    surface.ticket = ticket;
+    surface.phase = "ready";
+    surface.busy = "result";
+    surface.message = "";
+    render();
+    let answer = null;
+    try {
+      answer = await api.get(legacyResultPath(surface.requestId));
+    } catch (failure) {
+      if (surface.ticket !== ticket) return;
+      surface.busy = "";
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      const kind = legacyFailureKind(failure);
+      surface.phase = "unknown";
+      surface.resume = kind === "denied" ? "submit" : "result";
+      surface.message = kind === "denied"
+        ? "尚未读到受理记录，可按原请求重试。"
+        : "请重新读取本次请求的结果。";
+      render();
+      return;
+    }
+    if (surface.ticket !== ticket) return;
+    surface.busy = "";
+    applyLegacyResult(surface, answer);
+  }
+
+  function scheduleLegacyPoll(surface) {
+    clearLegacyPoll();
+    if (!surface || surface.busy !== "result" || !surface.requestId) return;
+    if (typeof setTimeout !== "function") return;
+    legacyPoll = setTimeout(() => {
+      legacyPoll = null;
+      void pollLegacyResult(surface);
+    }, legacyPollMs);
+    if (legacyPoll && typeof legacyPoll.unref === "function") legacyPoll.unref();
+  }
+
+  async function pollLegacyResult(surface) {
+    if (!surface || legacySurface(surface.scope) !== surface) return;
+    if (surface.busy !== "result" || !surface.requestId) return;
+    await readLegacyResult(surface);
+  }
+
+  function preflightApplication(preflight) {
+    const plan = preflight && preflight.answer && preflight.answer.plan && typeof preflight.answer.plan === "object"
+      ? preflight.answer.plan
+      : {};
+    const uid = preflight && typeof preflight.uid === "string" ? preflight.uid : "";
+    const resourceVersion = typeof plan.resourceVersion === "string" ? plan.resourceVersion : "";
+    if (uid === "" || resourceVersion === "") return null;
+    const identity = preflight && preflight.identity ? preflight.identity : {};
+    return {
+      uid,
+      resourceVersion,
+      namespace: typeof identity.namespace === "string" ? identity.namespace : "",
+      name: typeof identity.name === "string" ? identity.name : "",
+    };
+  }
+
+  // probePreflightLegacy asks the trusted entry whether the session has its
+  // own approved legacy items for the blocked instance; only then does the
+  // preflight offer 「管理本人的快捷方式」 (DASH-C-84, DASH-C-88).
+  async function probePreflightLegacy(preflight) {
+    if (!preflight || preflight.kind !== "uninstall" || !canRemoveLegacy()) return;
+    if (!uninstallHasLegacyBlocker(preflight.answer)) return;
+    const ticket = {};
+    preflight.legacyTicket = ticket;
+    preflight.legacy = { phase: "loading", selections: [], message: "", failure: null };
+    render();
+    if (!preflight.uid) {
+      const uid = await readPreflightUID(preflight, sessionEpoch);
+      if (preflight.legacyTicket !== ticket || state.preflight !== preflight) {
+        if (!state.session) render();
+        return;
+      }
+      if (!uid.ok || !uid.uid) {
+        preflight.legacy = {
+          phase: "failed",
+          selections: [],
+          message: legacyFailureMessage(uid.failure, "无法核对实例身份，暂时不能管理本人快捷方式。"),
+          failure: uid.failure || null,
+        };
+        render();
+        return;
+      }
+      preflight.uid = uid.uid;
+    }
+    const application = preflightApplication(preflight);
+    if (!application) {
+      preflight.legacy = {
+        phase: "failed",
+        selections: [],
+        message: "无法核对实例身份，暂时不能管理本人快捷方式。",
+        failure: null,
+      };
+      render();
+      return;
+    }
+    let answer = null;
+    try {
+      answer = await api.write("POST", LEGACY_SELECTIONS_PATH, legacyBody(application));
+    } catch (failure) {
+      if (preflight.legacyTicket !== ticket || state.preflight !== preflight) return;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      const kind = legacyFailureKind(failure);
+      preflight.legacy = {
+        phase: kind === "unavailable" ? "unavailable" : "failed",
+        selections: [],
+        message: legacyFailureMessage(failure, "无法读取快捷方式来源。"),
+        failure,
+      };
+      render();
+      return;
+    }
+    if (preflight.legacyTicket !== ticket || state.preflight !== preflight) return;
+    preflight.legacy = { phase: "ready", selections: legacySelectionsOf(answer), message: "", failure: null };
+    render();
+  }
+
+  async function retryLegacyProbe(scope, rowKey = "") {
+    if (scope === "preflight") {
+      await probePreflightLegacy(state.preflight);
+      return;
+    }
+    const probe = rowKey ? state.blockedLegacy[rowKey] : null;
+    if (!probe || !probe.identity) return;
+    await probeOutcomeLegacy(rowKey, probe.identity, probe.rowUid || "");
+  }
+
+  // syncBlockedOutcomeProbes checks each blocked uninstall row once and keeps
+  // the probe results for the rows the page still lists (DASH-C-84).
+  function syncBlockedOutcomeProbes(page) {
+    if (!page || page.id !== "app-center") return;
+    const rows = [];
+    const items = Array.isArray(page.items) ? page.items : [];
+    for (const item of items) {
+      if (!item) continue;
+      const list = Array.isArray(item.rows) ? item.rows : [];
+      list.forEach((row, index) => {
+        const value = row && row.value && typeof row.value === "object" && !Array.isArray(row.value) ? row.value : {};
+        const uninstall = value.uninstall && typeof value.uninstall === "object" ? value.uninstall : null;
+        if (!uninstall || !uninstallOutcomeBlocked(value).blocked) return;
+        const name = typeof value.name === "string" ? value.name : "";
+        const namespace = typeof value.namespace === "string" ? value.namespace : "";
+        if (name === "" || namespace === "") return;
+        rows.push({
+          rowKey: `row:${item.id}:${index}`,
+          identity: { name, namespace },
+          rowUid: typeof value.uid === "string" ? value.uid : "",
+        });
+      });
+    }
+    const kept = {};
+    for (const row of rows) {
+      if (state.blockedLegacy[row.rowKey]) kept[row.rowKey] = state.blockedLegacy[row.rowKey];
+    }
+    state.blockedLegacy = kept;
+    if (!canRemoveLegacy()) return;
+    for (const row of rows) {
+      const existing = kept[row.rowKey];
+      if (existing && existing.phase === "loading") continue;
+      if (existing && existing.rowUid === row.rowUid) continue;
+      void probeOutcomeLegacy(row.rowKey, row.identity, row.rowUid);
+    }
+  }
+
+  async function probeOutcomeLegacy(rowKey, identity, rowUid = "") {
+    if (!canRemoveLegacy() || !rowKey || !identity) return;
+    const probe = {
+      phase: "loading",
+      selections: [],
+      message: "",
+      failure: null,
+      identity: { name: identity.name, namespace: identity.namespace },
+      rowUid,
+      application: null,
+    };
+    state.blockedLegacy = { ...state.blockedLegacy, [rowKey]: probe };
+    render();
+    let application = null;
+    try {
+      application = await readLegacyApplication(identity);
+    } catch (failure) {
+      if (state.blockedLegacy[rowKey] !== probe) return;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      state.blockedLegacy = {
+        ...state.blockedLegacy,
+        [rowKey]: { ...probe, phase: "failed", message: legacyFailureMessage(failure, "无法核对本人可移除的快捷方式。") },
+      };
+      render();
+      return;
+    }
+    if (state.blockedLegacy[rowKey] !== probe) return;
+    if (!application) {
+      state.blockedLegacy = {
+        ...state.blockedLegacy,
+        [rowKey]: { ...probe, phase: "failed", message: "无法核对实例身份，暂时不能管理本人快捷方式。" },
+      };
+      render();
+      return;
+    }
+    let answer = null;
+    try {
+      answer = await api.write("POST", LEGACY_SELECTIONS_PATH, legacyBody(application));
+    } catch (failure) {
+      if (state.blockedLegacy[rowKey] !== probe) return;
+      if (failure && failure.status === 401) {
+        forgetSession();
+        render();
+        return;
+      }
+      const kind = legacyFailureKind(failure);
+      state.blockedLegacy = {
+        ...state.blockedLegacy,
+        [rowKey]: {
+          ...probe,
+          application,
+          phase: kind === "unavailable" ? "unavailable" : "failed",
+          message: legacyFailureMessage(failure, "无法读取快捷方式来源。"),
+          failure,
+        },
+      };
+      render();
+      return;
+    }
+    if (state.blockedLegacy[rowKey] !== probe) return;
+    state.blockedLegacy = {
+      ...state.blockedLegacy,
+      [rowKey]: { ...probe, application, phase: "ready", selections: legacySelectionsOf(answer) },
+    };
+    render();
+  }
+
+  function openLegacyTarget(source, rowKey = "") {
+    if (source === "preflight") {
+      const preflight = state.preflight;
+      if (!preflight || !preflight.legacy || preflight.legacy.phase !== "ready") return undefined;
+      if (!preflight.legacy.selections.length) return undefined;
+      const surface = newLegacyPanel({
+        scope: "target",
+        application: preflightApplication(preflight),
+        identity: preflight.identity,
+        source: "preflight",
+        key: preflight.key,
+        backLabel: "返回卸载预检",
+      });
+      surface.phase = "ready";
+      surface.selections = preflight.legacy.selections.slice();
+      preflight.legacyOpen = true;
+      state.targetLegacy = surface;
+      state.focusSelector = `[data-legacy-choice="target"][data-legacy-index="0"]`;
+      render();
+      return undefined;
+    }
+    if (source === "outcome") {
+      const probe = rowKey ? state.blockedLegacy[rowKey] : null;
+      if (!probe || probe.phase !== "ready" || !probe.selections.length) return undefined;
+      const surface = newLegacyPanel({
+        scope: "target",
+        application: probe.application,
+        identity: probe.identity,
+        rowUid: probe.rowUid || "",
+        source: "outcome",
+        key: rowKey,
+        backLabel: "返回卸载进度",
+      });
+      surface.phase = "ready";
+      surface.selections = probe.selections.slice();
+      state.targetLegacy = surface;
+      state.focusSelector = `[data-legacy-choice="target"][data-legacy-index="0"]`;
+      render();
+      return undefined;
+    }
+    return undefined;
+  }
+
+  async function closeLegacyTarget() {
+    const surface = state.targetLegacy;
+    if (!surface || surface.busy) return;
+    const { source, key } = surface;
+    state.targetLegacy = null;
+    clearLegacyPoll();
+    if (source === "outcome") {
+      // The probe's selection tokens were bound to the opened panel. Drop the
+      // cached probe so the page refresh issues a fresh selection read instead
+      // of reopening with a possibly consumed token (DASH-C-84, KOSD-C-128).
+      const remaining = { ...state.blockedLegacy };
+      delete remaining[key];
+      state.blockedLegacy = remaining;
+    }
+    if (source === "preflight" && state.preflight && state.preflight.key === key) {
+      state.preflight.legacyOpen = false;
+      state.focusSelector = `[data-legacy-open="preflight"]`;
+      render();
+      await loadPreflight(state.preflight);
+      return;
+    }
+    render();
+    if (state.pageId) await refresh(state.pageId);
+  }
+
+  async function finishTargetLegacySuccess(surface) {
+    const { source, key } = surface;
+    clearLegacyPoll();
+    if (source === "preflight" && state.preflight && state.preflight.key === key) {
+      const preflight = state.preflight;
+      preflight.legacyOpen = false;
+      preflight.successNotice = "已移除所选快捷方式。";
+      state.targetLegacy = null;
+      render();
+      await loadPreflight(preflight);
+      return;
+    }
+    state.targetLegacy = null;
+    state.uninstallNotice = {
+      ...state.uninstallNotice,
+      [key]: { message: "已移除所选快捷方式。", rowUid: surface.rowUid || "" },
+    };
+    const remaining = { ...state.blockedLegacy };
+    delete remaining[key];
+    state.blockedLegacy = remaining;
+    render();
+    if (state.pageId) await refresh(state.pageId);
   }
 
   // confirmPreflight submits the confirmed plan through the page action the
@@ -1895,6 +2804,42 @@ export function createApp({
     // text span inside the entry button. Resolve the entry once, so every
     // panel remembers the node that can be found again after a render.
     const trigger = panelEntry(event.target);
+    const legacyToggle = closest(event.target, "data-legacy-toggle");
+    if (legacyToggle) return toggleLegacyPanel(legacyToggle.getAttribute("data-legacy-toggle") || "");
+    const legacyChoice = closest(event.target, "data-legacy-choice");
+    if (legacyChoice) {
+      const rawIndex = legacyChoice.getAttribute("data-legacy-index");
+      return chooseLegacyOption(
+        legacyChoice.getAttribute("data-legacy-choice") || "",
+        rawIndex === null || rawIndex === "" ? NaN : Number(rawIndex),
+      );
+    }
+    const legacyCancel = closest(event.target, "data-legacy-cancel");
+    if (legacyCancel) return cancelLegacyChoice(legacyCancel.getAttribute("data-legacy-cancel") || "");
+    const legacyConfirm = closest(event.target, "data-legacy-confirm");
+    if (legacyConfirm) return confirmLegacyRemoval(legacyConfirm.getAttribute("data-legacy-confirm") || "");
+    const legacyRetry = closest(event.target, "data-legacy-retry");
+    if (legacyRetry) return retryLegacy(legacyRetry.getAttribute("data-legacy-retry") || "");
+    const legacyRetryResult = closest(event.target, "data-legacy-retry-result");
+    if (legacyRetryResult) return retryLegacyResult(legacyRetryResult.getAttribute("data-legacy-retry-result") || "");
+    const legacyResubmit = closest(event.target, "data-legacy-resubmit");
+    if (legacyResubmit) return retryLegacySubmit(legacyResubmit.getAttribute("data-legacy-resubmit") || "");
+    const legacyOpen = closest(event.target, "data-legacy-open");
+    if (legacyOpen) {
+      return openLegacyTarget(
+        legacyOpen.getAttribute("data-legacy-open") || "",
+        legacyOpen.getAttribute("data-legacy-row") || "",
+      );
+    }
+    const legacyBack = closest(event.target, "data-legacy-back");
+    if (legacyBack) return closeLegacyTarget();
+    const legacyProbeRetry = closest(event.target, "data-legacy-probe-retry");
+    if (legacyProbeRetry) {
+      return retryLegacyProbe(
+        legacyProbeRetry.getAttribute("data-legacy-probe-retry") || "",
+        legacyProbeRetry.getAttribute("data-legacy-row") || "",
+      );
+    }
     const navigation = closest(event.target, "data-nav");
     if (navigation) {
       return navigate(navigation.getAttribute("data-nav"));
@@ -2113,6 +3058,7 @@ export function createApp({
     }
     if (!invalidated && sessionEpoch !== epoch) return;
     render();
+    if (!invalidated && state.page) syncBlockedOutcomeProbes(state.page);
     if (!invalidated && sync) await syncPreflightResult();
   }
 

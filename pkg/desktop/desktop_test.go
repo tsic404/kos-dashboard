@@ -105,6 +105,28 @@ func object(namespace, name string, spec, status map[string]any) map[string]any 
 	return built
 }
 
+// fixtureApplicationUID is the identity a fixture Application carries; a
+// fixture entry's complete reference names the same value.
+func fixtureApplicationUID(namespace, name string) string {
+	return "uid-" + namespace + "-" + name
+}
+
+// fixtureApplicationReference is the complete reference one fixture entry
+// stores for the application it pins.
+func fixtureApplicationReference(namespace, name string) map[string]any {
+	return map[string]any{
+		"group": "kos.tsic.top", "kind": "Application", "namespace": namespace,
+		"name": name, "uid": fixtureApplicationUID(namespace, name), "resourceVersion": "1",
+	}
+}
+
+// applicationObject builds one stored Application with the fixture identity.
+func applicationObject(namespace, name string, status map[string]any) map[string]any {
+	stored := object(namespace, name, nil, status)
+	stored["metadata"].(map[string]any)["uid"] = fixtureApplicationUID(namespace, name)
+	return stored
+}
+
 // newClient builds a reader over one fake control plane as alice.
 func newClient(t *testing.T, server *httptest.Server) *Client {
 	t.Helper()
@@ -187,17 +209,24 @@ func TestPageListsTheFourSources(t *testing.T) {
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow.Add(-time.Minute),
 			object: object("default", "media-desktop", map[string]any{
 				"application": "media", "owner": "alice", "displayName": "媒体库", "launch": "media-web", "visibility": "everyone", "order": 1,
+				"applicationRef": fixtureApplicationReference("default", "media"),
 			}, nil)},
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "broken-desktop"}, observedAt: fixedNow.Add(-time.Minute),
-			object: object("default", "broken-desktop", map[string]any{"application": "broken", "owner": "alice", "order": 2}, nil)},
+			object: object("default", "broken-desktop", map[string]any{
+				"application": "broken", "owner": "alice", "order": 2,
+				"applicationRef": fixtureApplicationReference("default", "broken"),
+			}, nil)},
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "gone-desktop"}, observedAt: fixedNow.Add(-time.Minute),
-			object: object("default", "gone-desktop", map[string]any{"application": "gone", "owner": "alice", "order": 3}, nil)},
+			object: object("default", "gone-desktop", map[string]any{
+				"application": "gone", "owner": "alice", "order": 3,
+				"applicationRef": fixtureApplicationReference("default", "gone"),
+			}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: fixedNow.Add(-time.Minute),
-			object: object("default", "media", nil, map[string]any{"phase": "Ready", "health": map[string]any{"state": "Healthy"}})},
+			object: applicationObject("default", "media", map[string]any{"phase": "Ready", "health": map[string]any{"state": "Healthy"}})},
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "broken"}, observedAt: fixedNow.Add(-time.Minute),
-			object: object("default", "broken", nil, map[string]any{"phase": "Failed", "health": map[string]any{"state": "Unavailable"}})},
+			object: applicationObject("default", "broken", map[string]any{"phase": "Failed", "health": map[string]any{"state": "Unavailable"}})},
 	}
 	endpoints := []read{
 		{ref: Ref{Kind: "Endpoint", Namespace: "default", Name: "media-web"}, observedAt: fixedNow.Add(-time.Minute),
@@ -266,11 +295,14 @@ func TestPageListsTheFourSources(t *testing.T) {
 func TestUninstalledApplicationLeavesTheDesktop(t *testing.T) {
 	entries := []read{
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow,
-			object: object("default", "media-desktop", map[string]any{"application": "media", "owner": "alice"}, nil)},
+			object: object("default", "media-desktop", map[string]any{
+				"application": "media", "owner": "alice",
+				"applicationRef": fixtureApplicationReference("default", "media"),
+			}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "other"}, observedAt: fixedNow,
-			object: object("default", "other", nil, map[string]any{"phase": "Ready"})},
+			object: applicationObject("default", "other", map[string]any{"phase": "Ready"})},
 	}
 	server := fakeControlPlane(t, entries, applications, nil, fixedNow.Add(-time.Minute), preferencesRead(nil))
 	page, err := newClient(t, server).Page(t.Context())
@@ -408,11 +440,14 @@ func TestUnreadableReadStateCountsAsNothingRead(t *testing.T) {
 func TestReadStateFailureDegradesTheNotificationItem(t *testing.T) {
 	entries := []read{
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow,
-			object: object("default", "media-desktop", map[string]any{"application": "media", "owner": "alice"}, nil)},
+			object: object("default", "media-desktop", map[string]any{
+				"application": "media", "owner": "alice",
+				"applicationRef": fixtureApplicationReference("default", "media"),
+			}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: fixedNow,
-			object: object("default", "media", nil, map[string]any{"phase": "Ready"})},
+			object: applicationObject("default", "media", map[string]any{"phase": "Ready"})},
 	}
 	cases := []struct {
 		name    string
@@ -490,11 +525,14 @@ func TestStaleObservationMarksTheItem(t *testing.T) {
 	old := fixedNow.Add(-3 * time.Minute)
 	entries := []read{
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow,
-			object: object("default", "media-desktop", map[string]any{"application": "media", "owner": "alice"}, nil)},
+			object: object("default", "media-desktop", map[string]any{
+				"application": "media", "owner": "alice",
+				"applicationRef": fixtureApplicationReference("default", "media"),
+			}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: old,
-			object: object("default", "media", nil, map[string]any{"phase": "Ready"})},
+			object: applicationObject("default", "media", map[string]any{"phase": "Ready"})},
 	}
 	server := fakeControlPlane(t, entries, applications, nil, fixedNow.Add(-time.Minute), preferencesRead(nil))
 	page, err := newClient(t, server).Page(t.Context())
@@ -546,15 +584,17 @@ func TestPageProjection__KeepsEntryOrderAndCarriesNoPreference(t *testing.T) {
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "second"}, observedAt: fixedNow.Add(-time.Minute),
 			object: object("default", "second", map[string]any{
 				"application": "files", "owner": "alice", "displayName": "第二", "visibility": "everyone", "order": 2,
+				"applicationRef": fixtureApplicationReference("default", "files"),
 			}, nil)},
 		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "first"}, observedAt: fixedNow.Add(-time.Minute),
 			object: object("default", "first", map[string]any{
 				"application": "files", "owner": "alice", "displayName": "第一", "visibility": "everyone", "order": 1,
+				"applicationRef": fixtureApplicationReference("default", "files"),
 			}, nil)},
 	}
 	applications := []read{
 		{ref: Ref{Kind: "Application", Namespace: "default", Name: "files"}, observedAt: fixedNow.Add(-time.Minute),
-			object: object("default", "files", nil, map[string]any{"phase": "Ready", "health": map[string]any{"state": "Healthy"}})},
+			object: applicationObject("default", "files", map[string]any{"phase": "Ready", "health": map[string]any{"state": "Healthy"}})},
 	}
 	server := fakeControlPlane(t, entries, applications, nil, fixedNow.Add(-time.Minute), preferencesRead(map[string]string{
 		"layout": `{"schemaVersion":1,"position":"left","autoHide":true,"pinned":["files"]}`,
@@ -576,5 +616,114 @@ func TestPageProjection__KeepsEntryOrderAndCarriesNoPreference(t *testing.T) {
 		if strings.Contains(string(encoded), leaked) {
 			t.Fatalf("projection carries the preference value %q", leaked)
 		}
+	}
+}
+
+// TestPageProjection__HidesLegacyAndReplacedInstanceEntries checks that the
+// normal desktop never shows a legacy entry or an entry bound to the old UID as
+// a shortcut of a same-name replacement (DASH-C-30, ADR-059). Only the entry
+// whose complete reference names the installed instance is rendered.
+func TestPageProjection__HidesLegacyAndReplacedInstanceEntries(t *testing.T) {
+	oldReference := fixtureApplicationReference("default", "media")
+	oldReference["uid"] = "uid-default-media-old"
+	entries := []read{
+		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "legacy"}, observedAt: fixedNow,
+			object: object("default", "legacy", map[string]any{
+				"application": "media", "owner": "alice", "displayName": "旧条目",
+			}, nil)},
+		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "old-instance"}, observedAt: fixedNow,
+			object: object("default", "old-instance", map[string]any{
+				"application": "media", "owner": "alice", "displayName": "旧实例",
+				"applicationRef": oldReference,
+			}, nil)},
+		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "current"}, observedAt: fixedNow,
+			object: object("default", "current", map[string]any{
+				"application": "media", "owner": "alice", "displayName": "当前实例",
+				"applicationRef": fixtureApplicationReference("default", "media"),
+			}, nil)},
+	}
+	applications := []read{
+		{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: fixedNow,
+			object: applicationObject("default", "media", map[string]any{"phase": "Ready"})},
+	}
+	server := fakeControlPlane(t, entries, applications, nil, fixedNow.Add(-time.Minute), preferencesRead(nil))
+	page, err := newClient(t, server).Page(t.Context())
+	if err != nil {
+		t.Fatalf("read the desktop page: %v", err)
+	}
+	rendered := entriesOf(t, itemOf(t, page, ItemEntries))
+	if len(rendered) != 1 || rendered[0].Name != "current" {
+		t.Fatalf("entries = %+v, want only the entry bound to the installed instance", rendered)
+	}
+}
+
+// TestPageProjection__ResolvesAnEntryWhoseDisplayApplicationIsAbsent proves a
+// complete reference bound to the current application UID is enough to open an
+// entry when the optional spec.application field is absent (DASH-C-30).
+func TestPageProjection__ResolvesAnEntryWhoseDisplayApplicationIsAbsent(t *testing.T) {
+	entries := []read{
+		{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "media-desktop"}, observedAt: fixedNow,
+			object: object("default", "media-desktop", map[string]any{
+				"owner": "alice", "launch": "media-web",
+				"applicationRef": fixtureApplicationReference("default", "media"),
+			}, nil)},
+	}
+	applications := []read{
+		{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: fixedNow,
+			object: applicationObject("default", "media", map[string]any{"phase": "Ready"})},
+	}
+	endpoints := []read{
+		{ref: Ref{Kind: "Endpoint", Namespace: "default", Name: "media-web"}, observedAt: fixedNow,
+			object: object("default", "media-web", map[string]any{
+				"kind": "http.host", "targetApp": "media", "host": "media.example.test",
+			}, nil)},
+	}
+	server := fakeControlPlane(t, entries, applications, endpoints, fixedNow.Add(-time.Minute), preferencesRead(nil))
+	page, err := newClient(t, server).Page(t.Context())
+	if err != nil {
+		t.Fatalf("read the desktop page: %v", err)
+	}
+	rendered := entriesOf(t, itemOf(t, page, ItemEntries))
+	if len(rendered) != 1 {
+		t.Fatalf("entries = %+v, want the entry resolved through its complete reference", rendered)
+	}
+	if !rendered[0].IsAvailable || rendered[0].Endpoint != "media-web" ||
+		rendered[0].Address != "http://media.example.test/" ||
+		rendered[0].Application != "media" || rendered[0].DisplayName != "media" {
+		t.Fatalf("entry = %+v, want the media endpoint openable", rendered[0])
+	}
+}
+
+// TestPageProjection__HidesAnEntryWhoseDisplayApplicationDisagrees checks that
+// a stored display application which does not exactly name the reference is
+// treated as an unverifiable legacy value and left out of the normal desktop
+// (DASH-C-30).
+func TestPageProjection__HidesAnEntryWhoseDisplayApplicationDisagrees(t *testing.T) {
+	for name, application := range map[string]string{
+		"whitespace": "   ",
+		"empty":      "",
+		"another":    "files",
+	} {
+		t.Run(name, func(t *testing.T) {
+			entries := []read{
+				{ref: Ref{Kind: "DesktopEntry", Namespace: "default", Name: "inconsistent"}, observedAt: fixedNow,
+					object: object("default", "inconsistent", map[string]any{
+						"application": application, "owner": "alice",
+						"applicationRef": fixtureApplicationReference("default", "media"),
+					}, nil)},
+			}
+			applications := []read{
+				{ref: Ref{Kind: "Application", Namespace: "default", Name: "media"}, observedAt: fixedNow,
+					object: applicationObject("default", "media", map[string]any{"phase": "Ready"})},
+			}
+			server := fakeControlPlane(t, entries, applications, nil, fixedNow.Add(-time.Minute), preferencesRead(nil))
+			page, err := newClient(t, server).Page(t.Context())
+			if err != nil {
+				t.Fatalf("read the desktop page: %v", err)
+			}
+			if rendered := entriesOf(t, itemOf(t, page, ItemEntries)); len(rendered) != 0 {
+				t.Fatalf("entries = %+v, want an inconsistent display application left out", rendered)
+			}
+		})
 	}
 }

@@ -33,7 +33,7 @@ import (
 	"github.com/tsic404/kosd/pkg/pages"
 	"github.com/tsic404/kosd/pkg/panel"
 	"github.com/tsic404/kosd/pkg/write"
-	"github.com/tsic404/kosd/tests/acceptance/harness"
+	"github.com/tsic404/kosd/tests/integration/harness"
 
 	"github.com/tsic404/kos-dashboard/pkg/bff"
 )

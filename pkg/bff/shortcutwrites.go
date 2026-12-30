@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/reference"
+
 	"github.com/tsic404/kos-dashboard/pkg/desktop"
 	"github.com/tsic404/kos-dashboard/pkg/dock"
 )
@@ -184,13 +187,19 @@ func apiVersionGroup(apiVersion string) string {
 }
 
 // judgeEntryCreate judges one pin: the instance must be visible to the session,
-// and the entry's owner is the session account (DASH-C-82).
+// the entry's owner is the session account, and spec.applicationRef is the
+// complete reference built from the authoritative Application read rather than
+// the browser body (DASH-C-30, DASH-C-82, KOSD-C-104).
 func (s *Server) judgeEntryCreate(w http.ResponseWriter, r *http.Request, client *desktop.Client, account string, submitted io.Reader) (io.Reader, bool) {
 	object, ok := readEntryObject(w, submitted)
 	if !ok {
 		return nil, false
 	}
 	spec, _ := object["spec"].(map[string]any)
+	if spec == nil {
+		spec = map[string]any{}
+		object["spec"] = spec
+	}
 	application, _ := spec["application"].(string)
 	namespace := entryNamespace(object, r.URL.Query().Get(shortcutNamespace))
 	name := entryName(object)
@@ -198,16 +207,25 @@ func (s *Server) judgeEntryCreate(w http.ResponseWriter, r *http.Request, client
 		writeFailure(w, http.StatusBadRequest, "invalid_request", "桌面条目必须指明标识、命名空间与应用", "validate")
 		return nil, false
 	}
-	visible, err := client.Visible(r.Context(), desktop.Instance{Namespace: namespace, Application: application})
-	if err != nil {
+	target, err := client.ApplicationOf(r.Context(), desktop.Instance{Namespace: namespace, Application: application})
+	switch {
+	case errors.Is(err, desktop.ErrInstanceInvisible):
+		writeFailure(w, http.StatusNotFound, "not_found", "实例不可见或不存在，无法固定快捷方式", "authorize")
+		return nil, false
+	case err != nil:
 		s.writeDesktopFailure(w, err, "快捷方式写入失败：")
 		return nil, false
 	}
-	if !visible {
-		writeFailure(w, http.StatusNotFound, "not_found", "实例不可见或不存在，无法固定快捷方式", "authorize")
-		return nil, false
-	}
 	spec["owner"] = account
+	spec["application"] = target.Name
+	spec["applicationRef"] = map[string]any{
+		reference.FieldGroup:     api.Group,
+		reference.FieldKind:      dock.ApplicationKind,
+		reference.FieldNamespace: target.Namespace,
+		reference.FieldName:      target.Name,
+		reference.FieldUID:       target.UID,
+		reference.FieldVersion:   target.ResourceVersion,
+	}
 	return encodeEntry(w, object)
 }
 
@@ -272,6 +290,27 @@ func (s *Server) judgeEntryWrite(w http.ResponseWriter, r *http.Request, client 
 	if spec == nil {
 		spec = map[string]any{}
 		object["spec"] = spec
+	}
+	// The entry's application identity is fixed at pin time: an ordinary
+	// update keeps the stored reference and may neither replace it nor change
+	// the display application to another name (DASH-C-30).
+	application := entry.Application
+	if application == "" {
+		if refName, _ := entry.ApplicationRef["name"].(string); refName != "" {
+			application = refName
+		}
+	}
+	if application != "" {
+		if submittedApplication, _ := spec["application"].(string); submittedApplication != "" && submittedApplication != application {
+			writeFailure(w, http.StatusConflict, "conflict", "快捷方式的所属应用不可变更，请移除后重新固定", "write")
+			return nil, false
+		}
+		spec["application"] = application
+	}
+	if entry.ApplicationRef != nil {
+		spec["applicationRef"] = entry.ApplicationRef
+	} else {
+		delete(spec, "applicationRef")
 	}
 	if entry.Owner == "" {
 		// The entry has no owner: whether this write may proceed is the

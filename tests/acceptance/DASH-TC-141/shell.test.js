@@ -43,6 +43,7 @@ function routesFor(overrides = {}) {
     "GET /api/v1/auth/session": () => reply(200, { username: "owner", role: "Owner" }),
     "GET /api/v1/pages": () => reply(200, pageOnlyRegistry),
     "GET /api/v1/desktop": () => reply(200, desktopPage),
+    "POST /api/v1/desktop-entries/legacy-removal/selections:read": () => reply(200, { selections: [] }),
     "GET /api/v1/apps": () => reply(200, { items: [], notReady: [brokenRefusal] }),
     "GET /api/v1/dock": () => reply(200, { schemaVersion: 1, position: "bottom", autoHide: false, pinned: [], isStored: false, applications: [] }),
     "GET /api/v1/launcher": () => reply(200, { ...launcherView, applications: [], isStored: false }),

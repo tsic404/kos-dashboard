@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -25,12 +26,53 @@ func projected(ref map[string]any, object map[string]any) map[string]any {
 func mediaApplication() map[string]any {
 	return projected(
 		map[string]any{"kind": "Application", "namespace": "default", "name": "media"},
-		map[string]any{"metadata": map[string]any{"name": "media", "namespace": "default"}},
+		map[string]any{"metadata": map[string]any{
+			"name": "media", "namespace": "default",
+			"uid": "media-uid", "resourceVersion": "11",
+		}},
 	)
+}
+
+// applicationRead answers the authoritative single-object read pinning uses.
+func applicationRead(instance map[string]any) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(instance)
+	}
+}
+
+// applicationMissing answers the single-object read for an invisible instance.
+func applicationMissing(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"对象 Application/default/secret 不存在","stage":"read","retryable":false,"requiresUserAction":false,"sideEffects":"none"}}`))
+}
+
+// storedApplicationReference is the reference the pin writes from the
+// authoritative application read.
+func storedApplicationReference() map[string]any {
+	return map[string]any{
+		"group": "kos.tsic.top", "kind": "Application", "namespace": "default",
+		"name": "media", "uid": "media-uid", "resourceVersion": "11",
+	}
 }
 
 // desktopEntry is one stored shortcut with the given account as its owner.
 func desktopEntry(name, owner string) map[string]any {
+	return projected(
+		map[string]any{"kind": "DesktopEntry", "namespace": "default", "name": name},
+		map[string]any{
+			"metadata": map[string]any{"name": name, "namespace": "default", "resourceVersion": "7"},
+			"spec": map[string]any{
+				"application": "media", "owner": owner, "displayName": "媒体库",
+				"applicationRef": storedApplicationReference(),
+			},
+		},
+	)
+}
+
+// legacyDesktopEntry is a stored shortcut that carries no application reference.
+func legacyDesktopEntry(name, owner string) map[string]any {
 	return projected(
 		map[string]any{"kind": "DesktopEntry", "namespace": "default", "name": name},
 		map[string]any{
@@ -148,6 +190,7 @@ func entryRoutes(owner string, post, remove, change http.HandlerFunc) map[string
 		"GET /api/v1/resources/Application": func(w http.ResponseWriter, r *http.Request) {
 			pageOfItems(w, r, mediaApplication())
 		},
+		"GET /api/v1/resources/Application/media":            applicationRead(mediaApplication()),
 		"GET /api/v1/resources/DesktopEntry/shortcut-own":    storedEntry(owner),
 		"POST /api/v1/resources/DesktopEntry":                post,
 		"DELETE /api/v1/resources/DesktopEntry/shortcut-own": remove,
@@ -311,7 +354,8 @@ func TestShortcuts__PinStampsTheSessionAccount(t *testing.T) {
 		"GET /api/v1/resources/Application": func(w http.ResponseWriter, r *http.Request) {
 			pageOfItems(w, r, mediaApplication())
 		},
-		"POST /api/v1/resources/DesktopEntry": acceptsPin,
+		"GET /api/v1/resources/Application/media": applicationRead(mediaApplication()),
+		"POST /api/v1/resources/DesktopEntry":     acceptsPin,
 	}, nil)
 
 	response, body := doWrite(t, front, cookies, http.MethodPost,
@@ -335,6 +379,14 @@ func TestShortcuts__PinStampsTheSessionAccount(t *testing.T) {
 	if !strings.Contains(write.Body, `"application":"media"`) || !strings.Contains(write.Body, `"name":"shortcut-new"`) {
 		t.Fatalf("write body = %s, want the named target", write.Body)
 	}
+	written := map[string]any{}
+	if err := json.Unmarshal([]byte(write.Body), &written); err != nil {
+		t.Fatalf("decode the written entry: %v", err)
+	}
+	spec, _ := written["spec"].(map[string]any)
+	if reference, _ := spec["applicationRef"].(map[string]any); !reflect.DeepEqual(reference, storedApplicationReference()) {
+		t.Fatalf("written applicationRef = %v, want the authoritative reference %v", reference, storedApplicationReference())
+	}
 }
 
 // TestShortcuts__PinRefusesAnInvisibleInstance checks that pinning is limited
@@ -342,10 +394,8 @@ func TestShortcuts__PinStampsTheSessionAccount(t *testing.T) {
 // (DASH-AC-81, DASH-C-82).
 func TestShortcuts__PinRefusesAnInvisibleInstance(t *testing.T) {
 	front, cookies, fake := signedFront(t, map[string]http.HandlerFunc{
-		"GET /api/v1/resources/Application": func(w http.ResponseWriter, r *http.Request) {
-			pageOfItems(w, r)
-		},
-		"POST /api/v1/resources/DesktopEntry": acceptsPin,
+		"GET /api/v1/resources/Application/secret": applicationMissing,
+		"POST /api/v1/resources/DesktopEntry":      acceptsPin,
 	}, nil)
 
 	response, body := doWrite(t, front, cookies, http.MethodPost,
@@ -368,6 +418,7 @@ func TestShortcuts__ExecutionUnavailableSubmitsOnce(t *testing.T) {
 		"GET /api/v1/resources/Application": func(w http.ResponseWriter, r *http.Request) {
 			pageOfItems(w, r, mediaApplication())
 		},
+		"GET /api/v1/resources/Application/media": applicationRead(mediaApplication()),
 		"POST /api/v1/resources/DesktopEntry": func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -397,6 +448,7 @@ func TestShortcuts__AcceptedWriteIsNotAFormalResult(t *testing.T) {
 		"GET /api/v1/resources/Application": func(w http.ResponseWriter, r *http.Request) {
 			pageOfItems(w, r, mediaApplication())
 		},
+		"GET /api/v1/resources/Application/media": applicationRead(mediaApplication()),
 		"GET /api/v1/resources/DesktopEntry": func(w http.ResponseWriter, r *http.Request) {
 			pageOfItems(w, r)
 		},
@@ -604,9 +656,14 @@ func TestShortcuts__ChangeKeepsTheEntryWithItsOwner(t *testing.T) {
 	}
 	front, cookies, fake := signedFront(t, entryRoutes("alice", acceptsPin, acceptsDelete, change), nil)
 
+	body := entryBody("shortcut-own", "media", "bob")
+	body["spec"].(map[string]any)["applicationRef"] = map[string]any{
+		"group": "kos.tsic.top", "kind": "Application", "namespace": "default",
+		"name": "media", "uid": "newer-uid", "resourceVersion": "99",
+	}
 	response, body := doWrite(t, front, cookies, http.MethodPut,
 		"/api/v1/resources/DesktopEntry/shortcut-own?apiVersion=desktop.kos.tsic.top/v1&namespace=default",
-		entryBody("shortcut-own", "media", "bob"))
+		body)
 	if response.StatusCode != http.StatusAccepted {
 		t.Fatalf("change = %d %v, want the control plane's acceptance", response.StatusCode, body)
 	}
@@ -622,6 +679,144 @@ func TestShortcuts__ChangeKeepsTheEntryWithItsOwner(t *testing.T) {
 	}
 	if !strings.Contains(write.Body, `"name":"shortcut-own"`) {
 		t.Fatalf("write body = %s, want the addressed entry's identity", write.Body)
+	}
+	written := map[string]any{}
+	if err := json.Unmarshal([]byte(write.Body), &written); err != nil {
+		t.Fatalf("decode the written entry: %v", err)
+	}
+	spec, _ := written["spec"].(map[string]any)
+	if reference, _ := spec["applicationRef"].(map[string]any); !reflect.DeepEqual(reference, storedApplicationReference()) {
+		t.Fatalf("written applicationRef = %v, want the stored reference %v", reference, storedApplicationReference())
+	}
+}
+
+// acceptsChange answers a PUT with the acceptance of the object the request
+// addressed when it carries the stored version the caller read.
+func acceptsChange(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("If-Match") != "7" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":{"code":"conflict","message":"precondition required","stage":"write","retryable":false,"requiresUserAction":true,"sideEffects":"none"}}`))
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/api/v1/resources/DesktopEntry/")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"accepted": true,
+		"ref":      map[string]any{"kind": "DesktopEntry", "namespace": r.URL.Query().Get("namespace"), "name": name},
+	})
+}
+
+// TestShortcuts__PinWritesTheAuthoritativeReferenceOverTheBrowserBody checks
+// that pinning ignores any reference the browser submits and builds
+// spec.applicationRef from the authoritative Application read (DASH-C-30,
+// KOSD-C-104).
+func TestShortcuts__PinWritesTheAuthoritativeReferenceOverTheBrowserBody(t *testing.T) {
+	front, cookies, fake := signedFront(t, map[string]http.HandlerFunc{
+		"GET /api/v1/resources/Application/media": applicationRead(mediaApplication()),
+		"POST /api/v1/resources/DesktopEntry":     acceptsPin,
+	}, nil)
+
+	body := entryBody("shortcut-new", "media", "bob")
+	body["spec"].(map[string]any)["applicationRef"] = map[string]any{
+		"group": "other.example.test", "kind": "Volume", "namespace": "other",
+		"name": "forged", "uid": "forged-uid", "resourceVersion": "99",
+	}
+	response, answer := doWrite(t, front, cookies, http.MethodPost,
+		"/api/v1/resources/DesktopEntry?apiVersion=desktop.kos.tsic.top/v1&namespace=default", body)
+	if response.StatusCode != http.StatusAccepted {
+		t.Fatalf("pin = %d %v, want the control plane's acceptance", response.StatusCode, answer)
+	}
+
+	write := onlyWrite(t, fake)
+	written := map[string]any{}
+	if err := json.Unmarshal([]byte(write.Body), &written); err != nil {
+		t.Fatalf("decode the written entry: %v", err)
+	}
+	spec, _ := written["spec"].(map[string]any)
+	if spec["owner"] != "alice" {
+		t.Fatalf("written owner = %v, want the session account", spec["owner"])
+	}
+	if spec["application"] != "media" {
+		t.Fatalf("written application = %v, want the verified application name", spec["application"])
+	}
+	if reference, _ := spec["applicationRef"].(map[string]any); !reflect.DeepEqual(reference, storedApplicationReference()) {
+		t.Fatalf("written applicationRef = %v, want the authoritative reference %v", reference, storedApplicationReference())
+	}
+}
+
+// TestShortcuts__PinFailsWithoutAnAuthoritativeBasis checks that a pin refuses
+// to write a reference when the authoritative Application read carries no UID
+// or resourceVersion (DASH-C-30).
+func TestShortcuts__PinFailsWithoutAnAuthoritativeBasis(t *testing.T) {
+	incomplete := projected(
+		map[string]any{"kind": "Application", "namespace": "default", "name": "media"},
+		map[string]any{"metadata": map[string]any{"name": "media", "namespace": "default"}},
+	)
+	front, cookies, fake := signedFront(t, map[string]http.HandlerFunc{
+		"GET /api/v1/resources/Application/media": applicationRead(incomplete),
+		"POST /api/v1/resources/DesktopEntry":     acceptsPin,
+	}, nil)
+
+	response, answer := doWrite(t, front, cookies, http.MethodPost,
+		"/api/v1/resources/DesktopEntry?apiVersion=desktop.kos.tsic.top/v1&namespace=default",
+		entryBody("shortcut-new", "media", ""))
+	if response.StatusCode != http.StatusBadGateway {
+		t.Fatalf("pin without an authoritative basis = %d %v, want %d", response.StatusCode, answer, http.StatusBadGateway)
+	}
+	if writes := unsafeWrites(fake); len(writes) != 0 {
+		t.Fatalf("entry writes = %+v, want nothing written without a complete reference", writes)
+	}
+}
+
+// TestShortcuts__ChangeRefusesToRebindTheApplication checks that an ordinary
+// update may not point an existing shortcut at another application: rebinding
+// requires removing and pinning again (DASH-C-30).
+func TestShortcuts__ChangeRefusesToRebindTheApplication(t *testing.T) {
+	front, cookies, fake := signedFront(t, entryRoutes("alice", acceptsPin, acceptsDelete, acceptsChange), nil)
+
+	response, answer := doWrite(t, front, cookies, http.MethodPut,
+		"/api/v1/resources/DesktopEntry/shortcut-own?apiVersion=desktop.kos.tsic.top/v1&namespace=default",
+		entryBody("shortcut-own", "files", ""))
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("rebinding update = %d %v, want %d", response.StatusCode, answer, http.StatusConflict)
+	}
+	if writes := unsafeWrites(fake); len(writes) != 0 {
+		t.Fatalf("entry writes = %+v, want no write that rebinds the entry", writes)
+	}
+}
+
+// TestShortcuts__ChangeOfLegacyEntryDoesNotAddAReference checks that an
+// ordinary update of an entry without a stored reference cannot smuggle one in
+// from the browser (DASH-C-30, ADR-059).
+func TestShortcuts__ChangeOfLegacyEntryDoesNotAddAReference(t *testing.T) {
+	routes := entryRoutes("alice", acceptsPin, acceptsDelete, acceptsChange)
+	routes["GET /api/v1/resources/DesktopEntry/shortcut-own"] = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(legacyDesktopEntry("shortcut-own", "alice"))
+	}
+	front, cookies, fake := signedFront(t, routes, nil)
+
+	body := entryBody("shortcut-own", "media", "bob")
+	body["spec"].(map[string]any)["applicationRef"] = storedApplicationReference()
+	response, answer := doWrite(t, front, cookies, http.MethodPut,
+		"/api/v1/resources/DesktopEntry/shortcut-own?apiVersion=desktop.kos.tsic.top/v1&namespace=default",
+		body)
+	if response.StatusCode != http.StatusAccepted {
+		t.Fatalf("legacy change = %d %v, want the control plane's acceptance", response.StatusCode, answer)
+	}
+	write := onlyWrite(t, fake)
+	written := map[string]any{}
+	if err := json.Unmarshal([]byte(write.Body), &written); err != nil {
+		t.Fatalf("decode the written entry: %v", err)
+	}
+	spec, _ := written["spec"].(map[string]any)
+	if _, found := spec["applicationRef"]; found {
+		t.Fatalf("written spec = %v, want no reference added to a legacy entry", spec)
+	}
+	if spec["owner"] != "alice" || spec["application"] != "media" {
+		t.Fatalf("written spec = %v, want the owner and application preserved", spec)
 	}
 }
 
@@ -912,7 +1107,8 @@ func TestShortcuts__ClassProbeUsesTheControlPlanesKeys(t *testing.T) {
 				"GET /api/v1/resources/Application": func(w http.ResponseWriter, r *http.Request) {
 					pageOfItems(w, r, mediaApplication())
 				},
-				"POST /api/v1/resources/DesktopEntry": acceptsPin,
+				"GET /api/v1/resources/Application/media": applicationRead(mediaApplication()),
+				"POST /api/v1/resources/DesktopEntry":     acceptsPin,
 			}, nil)
 			payload := "{" + field + `,"kind":"DesktopEntry","metadata":{"name":"shortcut-new","namespace":"default"},"spec":{"application":"media","owner":"bob"}}`
 			response, body := doWriteRaw(t, front, cookies, http.MethodPost,
@@ -935,7 +1131,8 @@ func TestShortcuts__WriteNeedsTheCSRFToken(t *testing.T) {
 		"GET /api/v1/resources/Application": func(w http.ResponseWriter, r *http.Request) {
 			pageOfItems(w, r, mediaApplication())
 		},
-		"POST /api/v1/resources/DesktopEntry": acceptsPin,
+		"GET /api/v1/resources/Application/media": applicationRead(mediaApplication()),
+		"POST /api/v1/resources/DesktopEntry":     acceptsPin,
 	}, nil)
 
 	request, err := http.NewRequest(http.MethodPost,

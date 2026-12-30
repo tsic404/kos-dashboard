@@ -179,6 +179,14 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.logout)
+	// The four KOSD-C-132 anonymous-removal routes bypass the local session,
+	// CSRF and Origin judges and reach kosd's trusted entry unchanged
+	// (DASH-C-88, DASH-C-89). They are registered on their paths, without a
+	// method filter, so kosd answers a wrong method with its own 405 and Allow.
+	mux.HandleFunc(legacyRemovalSelectionsPath, s.forwardLegacyRemoval)
+	mux.HandleFunc(legacyRemovalExchangePath, s.forwardLegacyRemoval)
+	mux.HandleFunc(legacyRemovalRequestsPath, s.forwardLegacyRemoval)
+	mux.HandleFunc(legacyRemovalRequestPrefix, s.forwardLegacyRemoval)
 	mux.HandleFunc("GET /api/v1/desktop", s.desktop)
 	// The caller's own desktop entries for one instance (DASH-C-84). The
 	// writes that pin and remove them stay on the control-plane resource API

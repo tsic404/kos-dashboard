@@ -23,9 +23,10 @@ const (
 	// Version is the package version this declaration belongs to.
 	Version = "1.0.0"
 	// FrameworkVersion is the framework API range the package targets. The
-	// declaration names its reference's class (C-98), which the framework
-	// serves from 1.1 on.
-	FrameworkVersion = ">=1.1 <2.0"
+	// controller requests shared-class deletion and the reference matches its
+	// target by UID, both served from framework API 1.3 on (KOSD-C-16,
+	// KOSD-C-19, KOSD-C-98, KOSD-C-107).
+	FrameworkVersion = ">=1.3 <2.0"
 	// APIGroup is the extension's own API group; it is never the kernel group
 	// (C-19).
 	APIGroup = "desktop.kos.tsic.top"
@@ -108,6 +109,31 @@ func notificationReadPath() string {
 	return "/api/v1/preferences/" + Identifier + "/" + PreferenceRead
 }
 
+// ControllerImage is the digest-pinned image the installation runs for the
+// desktop entry controller (KOSD-C-106). The release build supplies it through
+// the packer's -controller-image flag; the source tree carries none, so a
+// package packed without it declares no runtime and the control plane reports
+// ControllerRuntimeMissing instead of starting an image nobody approved.
+var ControllerImage string
+
+// controllerRuntime declares the independent backend only when an image was
+// injected; without one the declaration keeps the omitted form that reports
+// ControllerRuntimeMissing (KOSD-C-106, KOSD-C-110).
+func controllerRuntime() *extension.ControllerRuntime {
+	if ControllerImage == "" {
+		return nil
+	}
+	return &extension.ControllerRuntime{
+		Image: ControllerImage,
+		// ADR-059 lets the installation approve a named single-object delete
+		// on this namespaced shared class (KOSD-C-107). The request grants
+		// nothing without a matching installation approval.
+		SharedClassDelete: []extension.SharedClassDelete{{
+			Group: APIGroup, Resource: EntryResource,
+		}},
+	}
+}
+
 // Declaration is the kos-dashboard package (C-18): the entry class, the desktop
 // page and the preference domains the page writes.
 func Declaration() extension.Declaration {
@@ -123,17 +149,27 @@ func Declaration() extension.Declaration {
 				// The entry names its application as a declarative reference
 				// (C-19, C-98), so the kernel blocks deleting that application
 				// while the entry exists and lists the referencing entries.
+				// UID matching keeps an entry bound to the application
+				// instance it was pinned to across same-name replacement.
 				References: []extension.Reference{{
 					Path: ApplicationRefPath, Group: api.Group, Kind: ApplicationKind,
+					MatchTargetUID: true,
 				}},
 			}},
 			Controllers: []extension.Controller{{
-				// The lifecycle controller writes this package's class alone
-				// (C-20): it removes the entries of an application that is
-				// going away and keeps an installed application's entries.
-				ID:      EntryControllerID,
-				Manages: []extension.GroupKind{{Group: APIGroup, Kind: EntryKind}},
-				Scope:   extension.WriteScope{Groups: []string{APIGroup}},
+				// The lifecycle controller maintains the Reconciled condition
+				// and cleanup classification through this package's status
+				// subresource and, where the installation approved it, removes
+				// the entries of an application that is going away (C-20,
+				// KOSD-C-107, DASH-C-30). It never writes the entry's spec.
+				// Application changes trigger a round so an uninstall reaches
+				// its entries without waiting for an entry change (KOSD-C-78,
+				// KOSD-C-79, DASH-C-30); observation grants no write.
+				ID:       EntryControllerID,
+				Manages:  []extension.GroupKind{{Group: APIGroup, Kind: EntryKind}},
+				Observes: []extension.GroupKind{{Group: api.Group, Kind: ApplicationKind}},
+				Scope:    extension.WriteScope{Groups: []string{APIGroup}},
+				Runtime:  controllerRuntime(),
 			}},
 			Pages: []extension.Page{DesktopPage()},
 			Preferences: []extension.PreferenceSchema{
@@ -163,10 +199,15 @@ func Declaration() extension.Declaration {
 			},
 			{
 				// The controller reads the kernel application each entry
-				// names; its write scope stays this package's own group.
+				// names and its own entry class across the approved namespaces,
+				// so the KOSD-C-128 inventory covers every account's stored
+				// entries; its write scope stays this package's own group.
 				Contribution: EntryControllerID,
 				ReadScope: extension.ReadScope{
-					Kinds: []extension.GroupKind{{Group: api.Group, Kind: ApplicationKind}},
+					Kinds: []extension.GroupKind{
+						{Group: api.Group, Kind: ApplicationKind},
+						{Group: APIGroup, Kind: EntryKind},
+					},
 				},
 			},
 		},

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsic404/kosd/tests/acceptance/harness"
+	"github.com/tsic404/kosd/tests/integration/harness"
 
 	"github.com/tsic404/kos-dashboard/pkg/apphost"
 )

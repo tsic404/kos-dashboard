@@ -141,21 +141,32 @@ func (s *Server) call(ctx context.Context, method, path string, body []byte) (in
 
 // callWithToken performs one buffered upstream call as one session.
 func (s *Server) callWithToken(ctx context.Context, method, path string, body []byte, token string) (int, string, []byte, error) {
-	request, err := s.upstreamRequest(ctx, method, path, "", bytes.NewReader(body), token)
+	status, header, payload, err := s.callWithTokenResponse(ctx, method, path, body, token)
 	if err != nil {
 		return 0, "", nil, err
+	}
+	return status, header.Get("Content-Type"), payload, nil
+}
+
+// callWithTokenResponse performs one buffered upstream call and keeps the
+// response headers, so the session routes can relay kosd's Set-Cookie headers
+// unchanged (DASH-C-89).
+func (s *Server) callWithTokenResponse(ctx context.Context, method, path string, body []byte, token string) (int, http.Header, []byte, error) {
+	request, err := s.upstreamRequest(ctx, method, path, "", bytes.NewReader(body), token)
+	if err != nil {
+		return 0, nil, nil, err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	response, err := s.client.Do(request)
 	if err != nil {
-		return 0, "", nil, err
+		return 0, nil, nil, err
 	}
 	defer response.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes))
 	if err != nil {
-		return 0, "", nil, err
+		return 0, nil, nil, err
 	}
-	return response.StatusCode, response.Header.Get("Content-Type"), payload, nil
+	return response.StatusCode, response.Header.Clone(), payload, nil
 }
 
 // copyHeaders copies one header set, leaving out the connection-scoped ones.

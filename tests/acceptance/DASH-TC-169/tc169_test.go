@@ -24,7 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/tsic404/kosd/pkg/write"
-	"github.com/tsic404/kosd/tests/acceptance/harness"
+	"github.com/tsic404/kosd/tests/integration/harness"
 
 	"github.com/tsic404/kos-dashboard/tests/acceptance/front"
 	"github.com/tsic404/kos-dashboard/tests/acceptance/scaffold"

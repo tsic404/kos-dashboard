@@ -3,8 +3,8 @@ module github.com/tsic404/kos-dashboard
 go 1.27.3
 
 require (
-	github.com/tsic404/kos-sdk v0.0.0-20261207055547-edae5bf0ea34
-	github.com/tsic404/kosd v0.0.0-20261209144823-e2f7c18abbfb
+	github.com/tsic404/kos-sdk v0.0.0-20261219181408-8535f0dc2c5d
+	github.com/tsic404/kosd v0.0.0-20261221011000-fbfe0e5649da
 	k8s.io/apimachinery v0.37.2
 	k8s.io/client-go v0.37.2
 	sigs.k8s.io/yaml v1.6.0
@@ -50,7 +50,7 @@ require (
 	github.com/prometheus/procfs v0.21.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
-	github.com/tsic404/kos-appstore v0.0.0-20261204063837-f7a7c9891331 // indirect
+	github.com/tsic404/kos-appstore v0.0.0-20261218033010-66c3eb0da562 // indirect
 	github.com/tsic404/kos-console v0.0.0-20261204051612-6481edb1d7ee // indirect
 	github.com/tsic404/kos-devicemanager v0.0.0-20261123022335-c1bd2da390fa // indirect
 	github.com/tsic404/kos-diagnostics v0.0.0-20261119100421-a6dfef2c3a62 // indirect

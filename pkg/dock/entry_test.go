@@ -144,6 +144,55 @@ func TestResolveKeepsAnUnavailableEntry(t *testing.T) {
 	}
 }
 
+// TestResolveUsesTheVerifiedReferenceWhenTheDisplayApplicationIsAbsent proves
+// a complete reference is enough to resolve an entry when the optional display
+// field is absent, and that resolving never writes it back (DASH-C-30).
+func TestResolveUsesTheVerifiedReferenceWhenTheDisplayApplicationIsAbsent(t *testing.T) {
+	reference := map[string]any{
+		"group": "kos.tsic.top", "kind": "Application", "namespace": "apps",
+		"name": "media", "uid": "media-uid", "resourceVersion": "3",
+	}
+	stored := entry(map[string]any{"applicationRef": reference})
+	endpoints := []*unstructured.Unstructured{
+		endpointObject("media-entry", string(v1beta1.EndpointKindHTTPHost), map[string]any{"host": "media.test"}),
+	}
+	view, err := Resolve(stored, application("media", "Ready"), endpoints)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if !view.IsAvailable || view.Launch.Endpoint != "media-entry" || view.Launch.Address != "http://media.test/" {
+		t.Fatalf("view = %+v, want the media endpoint openable through the reference", view)
+	}
+	if _, found, err := unstructured.NestedString(stored.Object, "spec", "application"); err != nil || found {
+		t.Fatalf("resolve wrote spec.application (found=%v, err=%v), want the stored spec untouched", found, err)
+	}
+}
+
+// TestResolveRefusesAnInconsistentDisplayApplication proves a stored empty or
+// whitespace display application is not treated as absent: even with a
+// complete reference the entry never becomes openable (DASH-C-30, ADR-059).
+func TestResolveRefusesAnInconsistentDisplayApplication(t *testing.T) {
+	for name, display := range map[string]string{"whitespace": "   ", "empty": ""} {
+		t.Run(name, func(t *testing.T) {
+			reference := map[string]any{
+				"group": "kos.tsic.top", "kind": "Application", "namespace": "apps",
+				"name": "media", "uid": "media-uid", "resourceVersion": "3",
+			}
+			stored := entry(map[string]any{"application": display, "applicationRef": reference})
+			endpoints := []*unstructured.Unstructured{
+				endpointObject("media-entry", string(v1beta1.EndpointKindHTTPHost), map[string]any{"host": "media.test"}),
+			}
+			view, err := Resolve(stored, application("media", "Ready"), endpoints)
+			if err != nil {
+				t.Fatalf("resolve: %v", err)
+			}
+			if view.IsAvailable {
+				t.Fatalf("view = %+v, want an inconsistent display application to stay closed", view)
+			}
+		})
+	}
+}
+
 // deleting marks one application as under deletion.
 func deleting(object *unstructured.Unstructured) *unstructured.Unstructured {
 	now := metav1.Now()

@@ -1,10 +1,10 @@
-// Package dashtc1 verifies the desktop page: the four display items DASH-C-52
+// Package desktoppage verifies the desktop page: the four display items DASH-C-52
 // declares are readable with their sources, the notification centre carries
 // the same events the object route does and the account's read state follows it
 // across browsers, and uninstalling an application takes its entries off the
 // desktop without touching the notification history (DASH-AC-1, DASH-C-27,
 // KOSD-C-53, KOSD-C-64).
-package dashtc1
+package desktoppage
 
 import (
 	"bytes"
@@ -28,7 +28,7 @@ import (
 	"github.com/tsic404/kosd/pkg/app"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/write"
-	"github.com/tsic404/kosd/tests/acceptance/harness"
+	"github.com/tsic404/kosd/tests/integration/harness"
 
 	"github.com/tsic404/kos-dashboard/pkg/bff"
 	"github.com/tsic404/kos-dashboard/pkg/dock"
@@ -68,10 +68,10 @@ spec:
           image: example.test/media:1
 `
 
-// TestTC1DesktopPageReadsEverySource installs two applications and a desktop
+// TestDesktopPageReadsEverySource installs two applications and a desktop
 // component, reads the desktop page through the browser front and checks every
 // item and source DASH-C-52 declares.
-func TestTC1DesktopPageReadsEverySource(t *testing.T) {
+func TestDesktopPageReadsEverySource(t *testing.T) {
 	cluster := harness.Start(t)
 	cluster.InstallCRD(t, dock.APIGroup, dock.EntryVersion, dock.EntryKind, dock.EntryResource, true)
 	cluster.InstallDefinition(t, harness.DefinitionWithTemplate(t, definitionName, mediaTemplate, nil))
@@ -106,7 +106,7 @@ func TestTC1DesktopPageReadsEverySource(t *testing.T) {
 	front, cookies := startFront(t, shell, ownerName, ownerPassword)
 
 	for name, application := range map[string]string{firstEntry: firstApplication, secondEntry: secondApplication} {
-		addEntry(t, front, cookies, name, application)
+		addEntry(t, cluster, name, application)
 	}
 
 	page := readDesktop(t, front, cookies)
@@ -309,22 +309,32 @@ func startFront(t *testing.T, shell *harness.Shell, username, password string) (
 	return front, cookies
 }
 
-// addEntry creates one desktop entry through the page's declared add action.
-func addEntry(t *testing.T, front *httptest.Server, cookies http.Header, name, application string) {
+// addEntry seeds one desktop entry with the complete reference the fixed user
+// write path records when it pins the entry (DASH-C-30).
+func addEntry(t *testing.T, cluster *harness.Cluster, name, application string) {
 	t.Helper()
-	method, path := harness.PageAction(t, dock.DesktopPage(), dock.ActionAddEntry, "", harness.Namespace)
-	body, err := json.Marshal(map[string]any{
+	stored, err := cluster.Direct(t, api.Group, v1beta1.Version, dock.ApplicationKind, harness.Namespace).
+		Get(context.Background(), application, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read application %s: %v", application, err)
+	}
+	body := map[string]any{
 		"apiVersion": dock.APIGroup + "/" + dock.EntryVersion,
 		"kind":       dock.EntryKind,
 		"metadata":   map[string]any{"name": name, "namespace": harness.Namespace},
-		"spec":       map[string]any{"application": application, "visibility": dock.VisibilityEveryone},
-	})
-	if err != nil {
-		t.Fatalf("encode entry %s: %v", name, err)
+		"spec": map[string]any{
+			"application": application,
+			"owner":       ownerName,
+			"visibility":  dock.VisibilityEveryone,
+			"applicationRef": map[string]any{
+				"group": api.Group, "kind": dock.ApplicationKind, "namespace": harness.Namespace,
+				"name": application, "uid": string(stored.GetUID()), "resourceVersion": stored.GetResourceVersion(),
+			},
+		},
 	}
-	response := call(t, front, method, path, cookies.Get("Cookie"), strings.NewReader(string(body)), cookies.Get("X-CSRF-Token"))
-	if response.status != http.StatusAccepted {
-		t.Fatalf("create entry %s = %d %v", name, response.status, response.body)
+	if _, err := cluster.ExtensionResource(dock.APIGroup, dock.EntryVersion, dock.EntryResource, harness.Namespace).
+		Create(context.Background(), &unstructured.Unstructured{Object: body}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create entry %s: %v", name, err)
 	}
 }
 
