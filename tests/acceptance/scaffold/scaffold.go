@@ -4,7 +4,7 @@
 // class exist, publishes the install passes a case makes, and hands back one
 // Owner session with the control-plane URL the browser front proxies.
 //
-// The fixtures DASH-TC-166, DASH-TC-169 and DASH-TC-170 share live here:
+// The fixtures for terminal_host (DASH-TC-166), DASH-TC-169 and DASH-TC-170 share live here:
 // installing further first-party extensions into the same pass, writing events
 // about objects the three account roles see differently, seeding an external
 // delivery record, and a control plane whose event read can be made to fail so

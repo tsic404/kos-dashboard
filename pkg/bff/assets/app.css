@@ -2552,3 +2552,334 @@ body {
     gap: 0.1rem;
   }
 }
+
+/* Built-in terminal control (DASH-C-87, CONSOLE-C-8..18) */
+
+.terminal {
+  display: grid;
+  gap: 0.75rem;
+  min-height: 0;
+}
+
+.terminal h2,
+.terminal h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.terminal-version {
+  max-width: 34rem;
+}
+
+.terminal-version code {
+  padding: 0.05rem 0.25rem;
+  border-radius: 0.25rem;
+  background: var(--accent);
+  font-size: 0.85em;
+}
+
+.terminal-step {
+  display: grid;
+  gap: 0.6rem;
+  min-height: 0;
+}
+
+.terminal-step-bar {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.terminal-type-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: 0.5rem;
+}
+
+.terminal-type,
+.terminal-target,
+.terminal-container,
+.terminal-back,
+.terminal-primary {
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: Canvas;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.terminal-type {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.terminal-type:hover,
+.terminal-target:hover,
+.terminal-container:hover {
+  background: var(--accent);
+}
+
+.terminal-primary {
+  background: var(--accent);
+  font-weight: 600;
+}
+
+.terminal-back {
+  color: var(--muted);
+}
+
+.terminal-type .hint,
+.terminal-target .hint,
+.terminal-pod-head .hint,
+.terminal-empty,
+.terminal-notice,
+.terminal-impact,
+.terminal-readback,
+.terminal-interruption,
+.terminal-unknown,
+.terminal-reason {
+  color: var(--muted);
+  font-size: 0.82rem;
+  margin: 0;
+}
+
+.terminal-notice,
+.terminal-unknown,
+.terminal-reason {
+  color: var(--text);
+}
+
+.terminal-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.terminal-target {
+  display: grid;
+  gap: 0.15rem;
+  width: 100%;
+}
+
+.terminal-pod {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+}
+
+.terminal-pod-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: baseline;
+}
+
+.terminal-containers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.terminal-container {
+  padding: 0.3rem 0.55rem;
+  font-size: 0.85rem;
+}
+
+.terminal-container[data-terminal-preselected="true"] {
+  border-color: var(--muted);
+}
+
+.terminal-meta {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: 0.35rem 0.75rem;
+}
+
+.terminal-meta div {
+  display: grid;
+  gap: 0.05rem;
+  min-width: 0;
+}
+
+.terminal-meta dt {
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.terminal-meta dd {
+  margin: 0;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.terminal-session {
+  display: grid;
+  gap: 0.6rem;
+  min-height: 0;
+}
+
+.terminal-session-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.terminal-session-head h2 {
+  margin: 0;
+}
+
+.terminal-state {
+  padding: 0.1rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.78rem;
+}
+
+.terminal-end {
+  /* The disconnect stays reachable at the right of the session header on any
+     viewport width (CONSOLE-C-18). */
+  margin-left: auto;
+  padding: 0.35rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: Canvas;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  flex: none;
+}
+
+.terminal-end:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.terminal-output {
+  margin: 0;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, CanvasText 6%, Canvas);
+  color: CanvasText;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 15rem;
+  min-height: 4rem;
+}
+
+.terminal-form {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.terminal-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: Canvas;
+  color: inherit;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+}
+
+.terminal-form button {
+  padding: 0.45rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--accent);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.terminal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.terminal-receipts-section,
+.terminal-audit {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.terminal-receipts,
+.terminal-audit-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 0.2rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.terminal-audit {
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
+
+.terminal-audit .terminal-back {
+  justify-self: start;
+}
+
+.terminal-audit-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 0.8rem;
+}
+
+.terminal-failure {
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  /* Narrow: target and state come first in the session metadata, the
+     disconnect stays pinned to the right of the header and the output scrolls
+     inside its own box (CONSOLE-C-18). */
+  .terminal-session-head {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: Canvas;
+    padding: 0.25rem 0;
+  }
+
+  .terminal-session {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .terminal-session .terminal-meta {
+    grid-template-columns: minmax(0, 1fr);
+    order: 0;
+  }
+
+  .terminal-session .terminal-meta [data-terminal-meta="target"] {
+    order: -4;
+  }
+
+  .terminal-session .terminal-meta [data-terminal-meta="state"] {
+    order: -3;
+  }
+
+  .terminal-output {
+    max-height: 40vh;
+  }
+
+  .terminal-type-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -50,6 +50,11 @@ root.addEventListener("submit", (event) => {
   if (form.hasAttribute("data-install-form")) {
     event.preventDefault();
     app.submitInstallForm(form);
+    return;
+  }
+  if (form.hasAttribute("data-terminal-form")) {
+    event.preventDefault();
+    app.submitTerminalForm(form);
   }
 });
 document.addEventListener("keydown", (event) => {

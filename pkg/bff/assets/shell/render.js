@@ -8,6 +8,7 @@ import { renderDock } from "./dock.js";
 import { renderLauncher } from "./launcher.js";
 import { renderTaskbar } from "./windowbar.js";
 import { DESKTOP_PAGE_ID, pagesOf } from "./registry.js";
+import { renderTerminalIncompatible, renderTerminalSurface, terminalSurfaceOf } from "./terminal.js";
 import {
   renderLegacyPanel,
   renderLegacyProbe,
@@ -318,7 +319,14 @@ function renderPageSurface(state, pages) {
   const isListed = pages.some((entry) => entry.id === pageId);
   const pendingKey = state.pending && state.pending.pageId === pageId ? state.pending.key : "";
   let body = "";
-  if (page) {
+  const surface = page ? terminalSurfaceOf(page) : { kind: "plain" };
+  if (page && surface.kind === "terminal") {
+    // The terminal page is drawn by the shell's own built-in control; its
+    // projection items are never rendered as an ordinary page (DASH-C-87).
+    body = state.terminal ? renderTerminalSurface(state.terminal, session && session.role ? session.role : "") : "";
+  } else if (page && surface.kind === "incompatible") {
+    body = renderTerminalIncompatible(surface.version);
+  } else if (page) {
     body = renderPage(page, session, pendingKey, state.changes, state.preflight, {
       ...pageExtras(state),
       install: state.install || null,

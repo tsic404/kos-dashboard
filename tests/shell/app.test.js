@@ -2005,3 +2005,214 @@ test("安装表单输入__刷新后保留尚未提交的非敏感输入", async 
   assert.ok(root.innerHTML.includes('value="2"'));
   assert.deepEqual(app.state.install.draft.fields, { image: "custom/image", replicas: "2" });
 });
+
+test("终端输出帧原地更新，保留未提交草稿、焦点与光标", async () => {
+  const START = Date.parse("2026-03-01T12:00:00Z");
+  const view = (overrides = {}) => ({
+    sessionId: "s1",
+    targetType: "node",
+    targetId: "node-1",
+    targetUid: "uid-node-1",
+    namespace: "",
+    container: "",
+    executionIdentity: "root@node",
+    state: "connecting",
+    expiresAt: new Date(START + 5 * 60 * 1000).toISOString(),
+    idleTimeoutMinutes: 10,
+    limits: { account: 3, target: 2 },
+    usage: { account: 1, target: 1 },
+    ...overrides,
+  });
+  const page = {
+    id: "terminal",
+    title: "终端",
+    location: "desktop",
+    requiredRole: "Member",
+    presentation: "terminal-v1",
+    sources: ["computed", "object", "read", "database"],
+    items: [
+      {
+        id: "target-types",
+        label: "目标类型",
+        source: "computed",
+        value: {
+          node: { available: true, identity: "root@node", requiredRole: "Owner" },
+          pod: { available: true, requiredRole: "Member" },
+        },
+      },
+      {
+        id: "node-targets",
+        label: "节点",
+        source: "object",
+        value: {
+          items: [
+            {
+              targetType: "node",
+              targetId: "node-1",
+              targetUid: "uid-node-1",
+              namespace: "",
+              container: "",
+              executionIdentities: ["root@node"],
+              observedAt: "2026-03-01T12:00:00Z",
+              stale: false,
+            },
+          ],
+          reason: "",
+          empty: "无可连接目标",
+        },
+      },
+      {
+        id: "pod-targets",
+        label: "Pod",
+        source: "object",
+        value: { items: [], reason: "", empty: "无可连接目标" },
+      },
+      { id: "session-state", label: "会话状态", source: "read", value: { sessions: [], rule: "" } },
+      { id: "session-audit", label: "会话审计", source: "database", value: { sessions: [], rule: "" } },
+    ],
+    actions: [],
+  };
+  const doc = { activeElement: null, documentElement: { setAttribute() {} } };
+  const input = {
+    value: "",
+    selectionStart: 0,
+    selectionEnd: 0,
+    getAttribute: (name) => (name === "data-terminal-input" ? "" : null),
+    focus() {
+      doc.activeElement = input;
+    },
+    setSelectionRange(start, end) {
+      input.selectionStart = start;
+      input.selectionEnd = end;
+    },
+  };
+  const output = { textContent: "", scrollTop: 0, scrollHeight: 80 };
+  let html = "";
+  let renders = 0;
+  const root = {
+    get innerHTML() {
+      return html;
+    },
+    set innerHTML(value) {
+      html = String(value);
+      renders += 1;
+    },
+    querySelector(selector) {
+      if (selector === "[data-terminal-input]") return html.includes("data-terminal-input") ? input : null;
+      if (selector === "[data-terminal-output]") return html.includes("data-terminal-output") ? output : null;
+      return null;
+    },
+  };
+  const chunks = [];
+  let pending = null;
+  const encoder = new TextEncoder();
+  const stream = {
+    push(text) {
+      chunks.push(text);
+      if (pending) {
+        const { resolve } = pending;
+        pending = null;
+        resolve({ done: false, value: encoder.encode(chunks.shift()) });
+      }
+    },
+    body: {
+      getReader() {
+        return {
+          read() {
+            if (chunks.length > 0) return Promise.resolve({ done: false, value: encoder.encode(chunks.shift()) });
+            return new Promise((resolve) => {
+              pending = { resolve };
+            });
+          },
+          cancel() {
+            return Promise.resolve();
+          },
+        };
+      },
+      cancel() {
+        return Promise.resolve();
+      },
+    },
+  };
+  let nextTimer = 1;
+  const clock = {
+    now: () => START,
+    setTimeout: () => nextTimer++,
+    clearTimeout() {},
+  };
+  const calls = [];
+  const api = {
+    async get(path) {
+      calls.push({ method: "GET", path });
+      if (path === "/api/v1/pages/terminal") return page;
+      if (path === "/api/v1/desktop") return { items: [] };
+      throw new Error(`unexpected GET ${path}`);
+    },
+    async write(method, path, body, headers) {
+      calls.push({ method, path, body, headers });
+      if (path === "/api/v1/terminal/sessions") return { sessionId: "s1", token: "tok", view: view() };
+      throw new Error(`unexpected write ${method} ${path}`);
+    },
+    async raw(method, path, options = {}) {
+      calls.push({ method, path, options });
+      if (path.startsWith("/api/v1/terminal/sessions/s1/attach?")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (name) => (name.toLowerCase() === "content-type" ? "application/x-ndjson" : null) },
+          body: stream.body,
+          text: async () => "",
+        };
+      }
+      throw new Error(`unexpected raw ${method} ${path}`);
+    },
+  };
+  const app = createApp({
+    api,
+    root,
+    storage: memoryStorage(),
+    EventSource: fakeEventSource().EventSource,
+    document: doc,
+    terminalClock: clock,
+  });
+  app.state.session = ownerSession;
+  app.state.registry = {
+    items: [{ id: "terminal", title: "终端", location: "desktop", sources: page.sources, items: [], actions: [] }],
+  };
+  const flush = async () => {
+    for (let index = 0; index < 20; index += 1) await Promise.resolve();
+  };
+  await app.navigate("terminal");
+  await app.handleClick({ target: elementWith({ "data-terminal-type": "node" }) });
+  await app.handleClick({ target: elementWith({ "data-terminal-node": "0" }) });
+  await app.handleClick({ target: elementWith({ "data-terminal-confirm": "true" }) });
+  await flush();
+  assert.ok(
+    calls.some((call) => call.method === "POST" && call.path.startsWith("/api/v1/terminal/sessions/s1/attach?")),
+    "会话没有进入 NDJSON 接入",
+  );
+  stream.push(`${JSON.stringify({ type: "state", sessionId: "s1", view: view({ state: "connected" }) })}\n`);
+  await flush();
+  assert.ok(html.includes("data-terminal-output"), "connected 首帧后没有渲染终端输出区域");
+
+  doc.activeElement = input;
+  input.value = "half typed";
+  input.selectionStart = 2;
+  input.selectionEnd = 5;
+  const rendersBefore = renders;
+  stream.push(`${JSON.stringify({ type: "output", sessionId: "s1", data: Buffer.from("hello").toString("base64") })}\n`);
+  await flush();
+  assert.equal(renders, rendersBefore, "输出帧触发了整页重渲染");
+  assert.equal(doc.activeElement, input, "输出帧丢失输入焦点");
+  assert.equal(input.value, "half typed", "输出帧丢失未提交草稿");
+  assert.equal(input.selectionStart, 2, "输出帧丢失选区起点");
+  assert.equal(input.selectionEnd, 5, "输出帧丢失选区终点");
+  assert.equal(output.textContent, "hello", "输出帧没有写入输出节点");
+
+  await app.handleClick({ target: elementWith({ "data-command": "tray" }) });
+  assert.ok(renders > rendersBefore, "无关面板操作没有重渲染");
+  assert.equal(doc.activeElement, input, "重渲染后焦点没有回到终端输入");
+  assert.equal(input.value, "half typed", "重渲染后未提交草稿丢失");
+  assert.equal(input.selectionStart, 2, "重渲染后选区起点丢失");
+  assert.equal(input.selectionEnd, 5, "重渲染后选区终点丢失");
+});

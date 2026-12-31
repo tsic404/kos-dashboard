@@ -40,7 +40,7 @@ export function cookieValue(cookie, name) {
 // createApi binds the client to one fetch and one document. Both are injected
 // so the shell can be exercised without a browser.
 export function createApi({ fetch: doFetch, document }) {
-  async function request(method, path, body, extraHeaders = {}) {
+  async function exchange(method, path, body, extraHeaders = {}) {
     const headers = { Accept: "application/json", ...(extraHeaders || {}) };
     const init = { method, headers, credentials: "same-origin" };
     if (body !== undefined) {
@@ -63,13 +63,34 @@ export function createApi({ fetch: doFetch, document }) {
         payload = null;
       }
     }
-    if (!response.ok) throw new Failure(response.status, payload);
-    return payload;
+    return { status: response.status, body: payload };
+  }
+
+  async function request(method, path, body, extraHeaders = {}) {
+    const answer = await exchange(method, path, body, extraHeaders);
+    if (answer.status < 200 || answer.status >= 300) throw new Failure(answer.status, answer.body);
+    return answer.body;
   }
 
   return {
     get: (path) => request("GET", path),
     write: (method, path, body, headers) => request(method, path, body, headers),
+    // exchange preserves the HTTP status for callers that must tell a 200
+    // terminal readback from any other 2xx answer (DASH-C-87).
+    exchange,
+    // raw issues one request without the JSON-only assumptions, so a caller
+    // that reads a byte stream or sends its own credential can set exactly the
+    // headers the protocol names. A console-session write still repeats the
+    // double-submit token; a request with credentials:"omit" carries its own
+    // Bearer credential instead (KOSD-C-90).
+    raw: (method, path, { headers = {}, body, credentials = "same-origin", signal, keepalive = false } = {}) => {
+      const finalHeaders = { ...(headers || {}) };
+      if (!SAFE_METHODS.includes(method) && credentials !== "omit" && !finalHeaders[CSRF_HEADER]) {
+        const token = document && typeof document.cookie === "string" ? cookieValue(document.cookie, CSRF_COOKIE) : "";
+        if (token) finalHeaders[CSRF_HEADER] = token;
+      }
+      return doFetch(path, { method, headers: finalHeaders, body, credentials, signal, keepalive });
+    },
     session: () => request("GET", "/api/v1/auth/session"),
     login: (username, password) => request("POST", "/api/v1/auth/login", { username, password }),
     changePassword: (currentPassword, newPassword) =>

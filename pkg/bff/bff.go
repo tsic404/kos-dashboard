@@ -90,6 +90,7 @@ type Config struct {
 type Server struct {
 	upstream          *url.URL
 	client            *http.Client
+	streamClient      *http.Client
 	sealer            *sealer
 	sealKey           []byte
 	now               func() time.Time
@@ -147,6 +148,14 @@ func New(config Config) (*Server, error) {
 	}
 	if server.client == nil {
 		server.client = &http.Client{Timeout: upstreamTimeout}
+	}
+	// The terminal stream keeps its deadline on the request context instead of
+	// a fixed client timeout, so one frame-by-frame relay can outlive a
+	// buffered read (DASH-C-87).
+	server.streamClient = &http.Client{
+		Transport:     server.client.Transport,
+		CheckRedirect: server.client.CheckRedirect,
+		Jar:           server.client.Jar,
 	}
 	if server.now == nil {
 		server.now = time.Now

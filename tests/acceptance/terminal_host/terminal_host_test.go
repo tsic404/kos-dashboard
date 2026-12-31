@@ -1,5 +1,6 @@
-// Package dashtc166 verifies DASH-TC-166: the terminal is a native page the
-// control plane renders, never an iframe and never a second cluster client.
+// Package terminalhost verifies the terminal host boundary (DASH-TC-166): the
+// terminal is a native page the control plane renders, never an iframe and
+// never a second cluster client.
 // The page lists a target, the session state and the audit records with the
 // source type DASH-C-52 assigns each; a signed-in account without the page's
 // role reaches the same refusal through the browser front that the control
@@ -7,7 +8,7 @@
 // and the session address while another component's page and an application
 // window keep working; re-enabling restores the page (DASH-AC-74, DASH-C-22,
 // DASH-C-52, KOSD-C-53, KOSD-C-90, KOSD-C-93, KOSD-C-96).
-package dashtc166
+package terminalhost
 
 import (
 	"context"
@@ -36,8 +37,10 @@ const (
 	terminalExtension = "kos-console"
 	// terminalPageID is the page the desktop opens from the terminal entry.
 	terminalPageID = "terminal"
-	// terminalAction connects one selected target; it is the session address.
-	terminalAction = "connect"
+	// terminalAction creates one session for the selected target; the end action
+	// is the session address.
+	terminalAction    = "terminal-create"
+	terminalEndAction = "terminal-end"
 	// otherComponent and otherPageID keep an independent surface in the same
 	// control plane, so disabling the terminal is observable as local.
 	otherComponent = "reports"
@@ -52,25 +55,31 @@ const (
 func reference(extensionID, item string) string { return extensionID + "/" + item }
 
 // terminalPage is what the console extension declares: a native page with the
-// three source types DASH-C-52 assigns the terminal (target object, session
-// state read, audit database) and the one connect action.
+// source types DASH-C-52 assigns the terminal (target types computed, target
+// lists object, session state read, audit database) and the create and end
+// actions (DASH-C-87, KOSD-C-53).
 func terminalPage() extension.Page {
 	return extension.Page{
-		ID: terminalPageID, Title: "终端", Location: "native",
+		ID: terminalPageID, Title: "终端", Location: "desktop",
 		RequiredRole: string(write.RoleMember),
 		Items: []extension.PageItem{
-			{ID: "target", Label: "目标", Source: extension.PageSourceObject,
-				Reference: reference(terminalExtension, "target"), Reason: "目标清单由控制面按权限过滤"},
-			{ID: "session", Label: "连接状态", Source: extension.PageSourceRead,
-				Reference: reference(terminalExtension, "session"), Reason: "会话状态在读取时取自控制面"},
-			{ID: "audit", Label: "审计", Source: extension.PageSourceDatabase,
-				Reference: reference(terminalExtension, "audit"), Reason: "审计记录只读"},
+			{ID: "target-types", Label: "目标类型", Source: extension.PageSourceComputed,
+				Reference: reference(terminalExtension, "target-types"), Reason: "目标类型由账号角色决定"},
+			{ID: "node-targets", Label: "节点", Source: extension.PageSourceObject,
+				Reference: reference(terminalExtension, "node-targets"), Reason: "节点清单由控制面按权限过滤"},
+			{ID: "pod-targets", Label: "Pod", Source: extension.PageSourceObject,
+				Reference: reference(terminalExtension, "pod-targets"), Reason: "Pod 清单由控制面按权限过滤"},
+			{ID: "session-state", Label: "会话状态", Source: extension.PageSourceRead,
+				Reference: reference(terminalExtension, "session-state"), Reason: "会话状态在读取时取自控制面"},
+			{ID: "session-audit", Label: "审计", Source: extension.PageSourceDatabase,
+				Reference: reference(terminalExtension, "session-audit"), Reason: "审计记录只读"},
 		},
-		// The connect action admits every role the page admits: a Member and
-		// the global Owner both reach it (C-59).
-		Actions: []extension.Action{{
-			ID: terminalAction, Method: http.MethodPost, Path: "/api/v1/terminal/sessions",
-		}},
+		// The session address admits every role the page admits: a Member and
+		// the global Owner both reach it (KOSD-C-59).
+		Actions: []extension.Action{
+			{ID: terminalAction, Method: http.MethodPost, Path: "/api/v1/terminal/sessions"},
+			{ID: terminalEndAction, Method: http.MethodDelete, Path: "/api/v1/terminal/sessions/{sessionId}"},
+		},
 	}
 }
 
@@ -113,12 +122,27 @@ type readings struct{}
 func (readings) Read(_ context.Context, _ identity.Session, item extension.PageItem) (pages.Reading, *controlplane.Error) {
 	var value map[string]any
 	switch item.Reference {
-	case reference(terminalExtension, "target"):
-		value = map[string]any{"kind": "Node", "name": "node-1"}
-	case reference(terminalExtension, "session"):
-		value = map[string]any{"session": "term-1", "identity": "root@node", "state": "connected"}
-	case reference(terminalExtension, "audit"):
-		value = map[string]any{"records": 2, "first": "term-1"}
+	case reference(terminalExtension, "target-types"):
+		value = map[string]any{
+			"node": map[string]any{"available": true, "identity": "root@node", "requiredRole": "Owner"},
+			"pod":  map[string]any{"available": true, "requiredRole": "Member"},
+		}
+	case reference(terminalExtension, "node-targets"):
+		value = map[string]any{"items": []any{map[string]any{
+			"targetType": "node", "targetId": "node-1", "targetUid": "uid-node-1",
+			"namespace": "", "container": "", "executionIdentities": []any{"root@node"},
+		}}}
+	case reference(terminalExtension, "pod-targets"):
+		value = map[string]any{"items": []any{}}
+	case reference(terminalExtension, "session-state"):
+		value = map[string]any{"sessions": []any{map[string]any{
+			"sessionId": "term-1", "executionIdentity": "root@node", "state": "connected",
+		}}}
+	case reference(terminalExtension, "session-audit"):
+		value = map[string]any{"sessions": []any{map[string]any{
+			"sessionId": "term-1",
+			"events":    []any{map[string]any{"event": "terminal.create", "result": "accepted"}},
+		}}}
 	default:
 		value = map[string]any{"reference": item.Reference}
 	}
@@ -132,6 +156,9 @@ type summary struct {
 	Location     string   `json:"location"`
 	RequiredRole string   `json:"requiredRole"`
 	Sources      []string `json:"sources"`
+	// Presentation is read to prove the registry keeps its list unchanged: the
+	// marker is only on the single-page read (KOSD-C-53).
+	Presentation string `json:"presentation,omitempty"`
 	Actions      []struct {
 		ID    string `json:"id"`
 		Entry struct {
@@ -152,10 +179,11 @@ type renderedItem struct {
 
 // renderedPage is one page read.
 type renderedPage struct {
-	ID      string         `json:"id"`
-	Title   string         `json:"title"`
-	Items   []renderedItem `json:"items"`
-	Actions []struct {
+	ID           string         `json:"id"`
+	Title        string         `json:"title"`
+	Presentation string         `json:"presentation,omitempty"`
+	Items        []renderedItem `json:"items"`
+	Actions      []struct {
 		ID    string `json:"id"`
 		Entry struct {
 			Method string `json:"method"`
@@ -164,8 +192,9 @@ type renderedPage struct {
 	} `json:"actions"`
 }
 
-// TestTC166TerminalHostBoundary is the case DASH-TC-166 describes.
-func TestTC166TerminalHostBoundary(t *testing.T) {
+// TestTerminalHostServesNativePageAndControlsAccess is the case DASH-TC-166
+// describes.
+func TestTerminalHostServesNativePageAndControlsAccess(t *testing.T) {
 	world := scaffold.Start(t, func(config *panel.Config) {
 		config.Now = time.Now
 		reader := readings{}
@@ -185,23 +214,31 @@ func TestTC166TerminalHostBoundary(t *testing.T) {
 	// the role the page requires and with none of the application fields a
 	// frame entry would need (DASH-C-22, KOSD-C-18).
 	term := pageOf(t, registry(t, desktop), terminalPageID)
-	if term.Title != "终端" || term.Location != "native" || term.RequiredRole != string(write.RoleMember) {
+	if term.Title != "终端" || term.Location != "desktop" || term.RequiredRole != string(write.RoleMember) {
 		t.Fatalf("terminal summary = %+v, want its declared title, native location and Member role", term)
 	}
-	if sources := sortedStrings(term.Sources); strings.Join(sources, ",") != "database,object,read" {
-		t.Fatalf("terminal sources = %v, want the DASH-C-52 object, read and database sources", sources)
+	// The registry summary keeps its list unchanged: the terminal marker is
+	// only on the single-page read (KOSD-C-53).
+	if term.Presentation != "" {
+		t.Fatalf("terminal registry summary carries presentation %q, want it unchanged", term.Presentation)
 	}
-	if len(term.Actions) != 1 || term.Actions[0].ID != terminalAction ||
-		term.Actions[0].Entry.Method != http.MethodPost || term.Actions[0].Entry.Path != "/api/v1/terminal/sessions" {
-		t.Fatalf("terminal actions = %+v, want the declared control-plane connect action", term.Actions)
+	if sources := sortedStrings(term.Sources); strings.Join(sources, ",") != "computed,database,object,read" {
+		t.Fatalf("terminal sources = %v, want the DASH-C-52 computed, object, read and database sources", sources)
+	}
+	if len(term.Actions) != 2 || term.Actions[0].ID != terminalAction ||
+		term.Actions[0].Entry.Method != http.MethodPost || term.Actions[0].Entry.Path != "/api/v1/terminal/sessions" ||
+		term.Actions[1].ID != terminalEndAction || term.Actions[1].Entry.Method != http.MethodDelete ||
+		term.Actions[1].Entry.Path != "/api/v1/terminal/sessions/{sessionId}" {
+		t.Fatalf("terminal actions = %+v, want the declared create and end actions", term.Actions)
 	}
 	if listed := registry(t, desktop); !hasPage(listed, otherPageID) {
 		t.Fatalf("page registry = %+v, want the independent report page", listed)
 	}
 
 	// The rendered page carries each item with the source type DASH-C-52
-	// assigns: the target from the object projection, the session state and
-	// output from the read source, the audit from the database source.
+	// assigns: the target types from the computed projection, the two target
+	// lists from the object projection, the session state from the read source
+	// and the audit from the database source.
 	pageAnswer := desktop.Call(http.MethodGet, "/api/v1/pages/"+terminalPageID, nil)
 	if pageAnswer.Status != http.StatusOK {
 		t.Fatalf("read the terminal page = %d %v", pageAnswer.Status, pageAnswer.Body)
@@ -210,9 +247,20 @@ func TestTC166TerminalHostBoundary(t *testing.T) {
 	if err := json.Unmarshal([]byte(pageAnswer.Body), &page); err != nil {
 		t.Fatalf("decode the terminal page: %v", err)
 	}
-	wantSources := map[string]string{"target": "object", "session": "read", "audit": "database"}
+	// The single-page read carries the presentation that selects the host's
+	// built-in terminal control (DASH-C-87, KOSD-C-53).
+	if page.Presentation != "terminal-v1" {
+		t.Fatalf("terminal presentation = %q, want terminal-v1 on the single-page read", page.Presentation)
+	}
+	if !strings.Contains(pageAnswer.Body, `"presentation":"terminal-v1"`) {
+		t.Fatalf("terminal page body carries no presentation marker: %s", pageAnswer.Body)
+	}
+	wantSources := map[string]string{
+		"target-types": "computed", "node-targets": "object", "pod-targets": "object",
+		"session-state": "read", "session-audit": "database",
+	}
 	if len(page.Items) != len(wantSources) {
-		t.Fatalf("terminal items = %+v, want the three DASH-C-52 items", page.Items)
+		t.Fatalf("terminal items = %+v, want the five DASH-C-52 items", page.Items)
 	}
 	for _, item := range page.Items {
 		if wantSources[item.ID] != item.Source {
@@ -222,7 +270,7 @@ func TestTC166TerminalHostBoundary(t *testing.T) {
 			t.Fatalf("terminal item %q carries no observation", item.ID)
 		}
 	}
-	for _, fragment := range []string{`"name":"node-1"`, `"identity":"root@node"`, `"state":"connected"`, `"records":2`} {
+	for _, fragment := range []string{`"targetType":"node"`, `"targetUid":"uid-node-1"`, `"root@node"`, `"state":"connected"`, `"terminal.create"`} {
 		if !strings.Contains(pageAnswer.Body, fragment) {
 			t.Fatalf("terminal page carries no %s: %s", fragment, pageAnswer.Body)
 		}
@@ -283,13 +331,18 @@ func TestTC166TerminalHostBoundary(t *testing.T) {
 
 	// A terminal session address that the control plane refuses is refused
 	// identically through the front; the front adds no session path of its own.
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		proxied := desktop.Call(method, "/api/v1/terminal/sessions", nil)
-		directStatus, directBody := world.Shell.Call(t, method, "/api/v1/terminal/sessions", nil, world.Owner)
-		if proxied.Status != directStatus || !reflect.DeepEqual(scaffold.ErrorOf(proxied.Decoded), directBody["error"]) {
-			t.Fatalf("%s session address through the front = %d %v, direct = %d %v",
-				method, proxied.Status, proxied.Body, directStatus, directBody)
-		}
+	proxied := desktop.Call(http.MethodGet, "/api/v1/terminal/sessions", nil)
+	directStatus, directBody := world.Shell.Call(t, http.MethodGet, "/api/v1/terminal/sessions", nil, world.Owner)
+	if proxied.Status != directStatus || !reflect.DeepEqual(scaffold.ErrorOf(proxied.Decoded), directBody["error"]) {
+		t.Fatalf("GET session address through the front = %d %v, direct = %d %v",
+			proxied.Status, proxied.Body, directStatus, directBody)
+	}
+	// A terminal write without its own console origin is refused by the BFF
+	// before any control-plane call (DASH-C-87, KOSD-C-90).
+	missingOrigin := desktop.Call(http.MethodPost, "/api/v1/terminal/sessions", nil)
+	if missingOrigin.Status != http.StatusForbidden || scaffold.ErrorOf(missingOrigin.Decoded)["code"] != "terminal_forbidden" {
+		t.Fatalf("POST terminal session without Origin = %d %v, want 403 terminal_forbidden",
+			missingOrigin.Status, missingOrigin.Body)
 	}
 
 	// Disabling the terminal component withdraws the entry and the session

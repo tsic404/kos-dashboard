@@ -31,6 +31,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		s.preflight(w, r)
 		return
 	}
+	if isTerminalPath(r.URL.Path) {
+		// The terminal surface is served from the console origin and front
+		// (DASH-C-87): its own origin and credential judges decide before
+		// any application token could take it for a window read.
+		s.proxyTerminal(w, r)
+		return
+	}
 	if token, submitted := applicationToken(r); submitted {
 		s.proxyApplication(w, r, token)
 		return

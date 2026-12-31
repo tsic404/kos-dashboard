@@ -34,6 +34,7 @@ import {
 } from "./install.js";
 import { subscribeStream } from "./stream.js";
 import { DESKTOP_PAGE_ID, findPage, firstPage, sourceOf } from "./registry.js";
+import { TERMINAL_PAGE_ID, createTerminal } from "./terminal.js";
 import { createWindowSession, emptySession, windowById, windowsOf as windowSet } from "./windows.js";
 import { createWindowLayer } from "./windowlayer.js";
 import { createAppHost } from "./apphost.js";
@@ -92,8 +93,19 @@ export function createApp({
   // liveness overrides the frame host's wait for the handshake and for the
   // application's next `alive`; the defaults are the contract's own (DASH-C-74).
   liveness = {},
+  // terminalClock bounds the built-in terminal's watchdogs and renewals in
+  // tests without waiting for the design's timeouts.
+  terminalClock = null,
 }) {
   const windows = createWindowSession({ api });
+  // The built-in terminal control owns the terminal page's target selection,
+  // session lifecycle and stream; the shell only renders and routes to it.
+  const terminal = createTerminal({
+    api,
+    clock: terminalClock,
+    onChange: () => render(),
+    onOutput: (session) => updateTerminalOutput(session),
+  });
   const layer = container && doc
     ? createWindowLayer({
         document: doc,
@@ -178,6 +190,7 @@ export function createApp({
     // show side by side, only the front window is presented (DASH-C-80).
     isNarrow: isNarrowViewport(),
     desktopShown: false,
+    terminal: terminal.state,
   };
   // desktopHidden names the windows the show-desktop command tucked away, so
   // the second command restores exactly those and never a window that was
@@ -191,6 +204,8 @@ export function createApp({
   // The browser's own width decides the presentation; a resize never writes a
   // preference (DASH-C-80, DASH-C-27).
   if (hostWindow && typeof hostWindow.addEventListener === "function") {
+    hostWindow.addEventListener("pagehide", () => terminal.unload());
+    hostWindow.addEventListener("beforeunload", () => terminal.unload());
     hostWindow.addEventListener("resize", () => {
       const narrow = isNarrowViewport();
       if (narrow === state.isNarrow) return;
@@ -228,11 +243,53 @@ export function createApp({
   // window is restarted, or it is closed (DASH-C-74).
   const stoppedWindows = new Map();
 
+  // updateTerminalOutput writes streamed terminal bytes into the rendered
+  // output node in place: an output frame must not replace the shell DOM, so
+  // the input draft, focus and caret survive while bytes keep arriving
+  // (DASH-C-87).
+  function updateTerminalOutput(session) {
+    if (!state.terminal || !state.terminal.active || state.terminal.kind !== "terminal") return;
+    if (!state.terminal.session || state.terminal.session.id !== session.id) return;
+    if (!root || typeof root.querySelector !== "function") return;
+    const output = root.querySelector("[data-terminal-output]");
+    if (!output) return;
+    output.textContent = typeof session.output === "string" ? session.output : "";
+    if (typeof output.scrollTop === "number" && typeof output.scrollHeight === "number") {
+      output.scrollTop = output.scrollHeight;
+    }
+  }
+
+  function terminalDraftOf(focused) {
+    if (!focused || typeof focused.getAttribute !== "function") return null;
+    if (focused.getAttribute("data-terminal-input") === null) return null;
+    return {
+      value: typeof focused.value === "string" ? focused.value : "",
+      start: typeof focused.selectionStart === "number" ? focused.selectionStart : null,
+      end: typeof focused.selectionEnd === "number" ? focused.selectionEnd : null,
+    };
+  }
+
+  function restoreTerminalDraft(draft) {
+    if (!draft || !root || typeof root.querySelector !== "function") return;
+    const input = root.querySelector("[data-terminal-input]");
+    if (!input) return;
+    input.value = draft.value;
+    if (typeof input.focus === "function") input.focus();
+    if (draft.start !== null && typeof input.setSelectionRange === "function") {
+      try {
+        input.setSelectionRange(draft.start, draft.end === null ? draft.start : draft.end);
+      } catch {
+        // The element does not support a selection range.
+      }
+    }
+  }
+
   function render() {
     // A render replaces the document, including the entry a closed panel just
     // returned the focus to. Keep that entry focused across the replacement so
     // a late read cannot drop the focus to BODY (DASH-C-78).
     const focused = doc && doc.activeElement;
+    const terminalDraft = terminalDraftOf(focused);
     const focusSelector = !state.launcherOpen && !state.trayOpen && !state.dockMenu
       ? triggerSelector(focused)
       : "";
@@ -251,6 +308,7 @@ export function createApp({
     }
     state.recent = readRecent(storage, recentStore());
     root.innerHTML = renderShell(state);
+    if (terminalDraft) restoreTerminalDraft(terminalDraft);
     if (state.focusSelector && typeof root.querySelector === "function") {
       const wanted = root.querySelector(state.focusSelector);
       state.focusSelector = "";
@@ -354,6 +412,7 @@ export function createApp({
   // navigate renders one listed page.
   async function navigate(pageId) {
     if (!state.session) return;
+    if (state.pageId === TERMINAL_PAGE_ID && pageId !== TERMINAL_PAGE_ID) terminal.leave();
     state.pageId = pageId;
     state.error = null;
     state.page = null;
@@ -371,6 +430,7 @@ export function createApp({
     clearInstallPoll();
     if (!findPage(state.registry, pageId)) {
       state.error = pageNotFound();
+      terminal.adopt(null, state.session.role || "");
       render();
       return;
     }
@@ -382,6 +442,7 @@ export function createApp({
       state.error = failure;
       if (failure.status === 401) forgetSession();
     }
+    if (state.session) terminal.adopt(state.page, state.session.role || "");
     render();
     if (pageId === DESKTOP_PAGE_ID) void loadDesktopLegacy();
     else if (state.page) syncBlockedOutcomeProbes(state.page);
@@ -457,6 +518,7 @@ export function createApp({
     state.desktopShown = false;
     desktopHidden = new Set();
     overlayTriggerSelector = "";
+    terminal.reset();
   }
 
   // loadSurfaces reads the installed applications, both layouts and the
@@ -3345,6 +3407,10 @@ export function createApp({
     }
     const legacyBack = closest(event.target, "data-legacy-back");
     if (legacyBack) return closeLegacyTarget();
+    if (state.terminal && state.terminal.active && state.terminal.kind === "terminal") {
+      const terminalAction = terminal.click(event.target);
+      if (terminalAction !== undefined) return terminalAction;
+    }
     const legacyProbeRetry = closest(event.target, "data-legacy-probe-retry");
     if (legacyProbeRetry) {
       return retryLegacyProbe(
@@ -3556,6 +3622,19 @@ export function createApp({
     return undefined;
   }
 
+  // submitTerminalForm sends the text typed into the built-in terminal
+  // control's own form; the shell's other forms keep their own handling.
+  function submitTerminalForm(form) {
+    if (!state.terminal || !state.terminal.active || state.terminal.kind !== "terminal") return;
+    const input = form && typeof form.querySelector === "function" ? form.querySelector("[data-terminal-input]") : null;
+    if (!input) return;
+    const value = input.value === undefined ? "" : input.value;
+    if (!terminal.submitInput(value)) return;
+    const current = root && typeof root.querySelector === "function" ? root.querySelector("[data-terminal-input]") : input;
+    if (current) current.value = "";
+    else input.value = "";
+  }
+
   // handleChange maps one select to its command: moving a window into another
   // workspace is the only choice the desktop offers as a list (DASH-C-74).
   function handleChange(event) {
@@ -3622,6 +3701,7 @@ export function createApp({
         if (failure && failure.code === "page_not_found") state.page = null;
       }
     }
+    if (!invalidated && state.session) terminal.adopt(state.page, state.session.role || "");
     if (!invalidated && sessionEpoch !== epoch) return;
     render();
     if (!invalidated && state.page) syncBlockedOutcomeProbes(state.page);
@@ -3674,6 +3754,7 @@ export function createApp({
     addressChanged,
     searchLauncher,
     closeOverlays,
+    submitTerminalForm,
     state,
   };
 }
