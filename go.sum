@@ -150,6 +150,8 @@ github.com/tsic404/kos-updater v0.0.0-20261204045208-67712ce384c9 h1:xFOQSZ52rHn
 github.com/tsic404/kos-updater v0.0.0-20261204045208-67712ce384c9/go.mod h1:pgdrluEDajDZEmV0GbyBQL64Mum5IeDHPk8UdrueedA=
 github.com/tsic404/kosd v0.0.0-20261221011000-fbfe0e5649da h1:jw/1+ngvtHGH6ZcBs8Mg0Brr5SM14Kaj10khM/NSnBo=
 github.com/tsic404/kosd v0.0.0-20261221011000-fbfe0e5649da/go.mod h1:0fvuNEGuTL/jyC3aiFRSQ/bMuT7AWI/6fursnxrVl0s=
+github.com/tsic404/kosd v0.1.1-0.20261231034618-667f7932ce12 h1:E3OVxORqty+/IyVGhRIpHWqUnMMX1tSyPCvPg4QHCqA=
+github.com/tsic404/kosd v0.1.1-0.20261231034618-667f7932ce12/go.mod h1:0fvuNEGuTL/jyC3aiFRSQ/bMuT7AWI/6fursnxrVl0s=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

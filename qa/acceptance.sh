@@ -9,14 +9,14 @@
 #   DASH-TC-149  record and serialized limits, migration, higher version
 #   DASH-TC-150  interaction state stays out of objects and preferences, outage
 #   DASH-TC-161  objects, control-plane database and preference values carry none
-#   DASH-TC-166  terminal host boundary: native page, refusal, disable
+#   terminal_host  DASH-TC-166 terminal host boundary: native page, refusal, disable
 #   DASH-TC-167  taskbar, drag/resize, snap and show desktop
 #   DASH-TC-168  start and search visibility, singleton focus, focus return
 #   DASH-TC-169  event source, window and empty result
 #   DASH-TC-170  narrow layout degradation keeps the arrangement and the work
 #   DASH-TC-171  state words, stale/unknown, partial read and appearance
 #
-# A case has a Go half (tc*_test.go: the control plane and the front) and a
+# A case has a Go half (*_test.go: the control plane and the front) and a
 # browser half (shell.test.js: the shell module). A half that is not present is
 # reported as MISSING and fails the run: a deleted or never-written case must
 # not report a clean verdict.
@@ -26,7 +26,7 @@ cd "$(dirname "$0")/.."
 
 GO=${GO:-go}
 JS=${JS:-node}
-CASES=${CASES:-"DASH-TC-148 DASH-TC-149 DASH-TC-150 DASH-TC-161 DASH-TC-166 DASH-TC-167 DASH-TC-168 DASH-TC-169 DASH-TC-170 DASH-TC-171"}
+CASES=${CASES:-"DASH-TC-148 DASH-TC-149 DASH-TC-150 DASH-TC-161 terminal_host DASH-TC-167 DASH-TC-168 DASH-TC-169 DASH-TC-170 DASH-TC-171"}
 
 # The Go halves boot the pinned control plane; the Makefile owns the version,
 # the download and the checksum.
