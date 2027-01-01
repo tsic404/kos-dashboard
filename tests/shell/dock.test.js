@@ -49,7 +49,8 @@ test("dock 应用图标取清单声明，跨 origin 的图标不加载", () => {
     menu: null,
   });
   assert.match(html, /src="https:\/\/files\.apps\.example\.test\/assets\/icon\.svg" data-icon="https:\/\/files\.apps\.example\.test\/assets\/icon\.svg"/);
-  assert.match(html, /src="https:\/\/notes\.apps\.example\.test\/assets\/icon\.svg" data-icon="assets\/icon\.svg"/);
+  const signedIcon = notesApp.iconAddress.replaceAll("&", "&amp;");
+  assert.ok(html.includes(`src="${signedIcon}" data-icon="assets/icon.svg"`), "包内图标没有走签名 /app-assets 地址");
   assert.ok(!html.includes('src="https://evil.example.test'), "外来 origin 的图标被加载了");
 });
 

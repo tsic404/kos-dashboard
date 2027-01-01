@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/tsic404/kos-dashboard/pkg/apphost"
@@ -43,6 +44,42 @@ func isOrigin(raw string) bool {
 	return parsed.Path == "" && parsed.RawQuery == "" && parsed.Fragment == ""
 }
 
+// decorateEntry adds the signed icon address a package-relative icon is loaded
+// from. The manifest icon stays as declared; only a signed /app-assets address
+// is served from the application origin (KOSD-C-73).
+func (s *Server) decorateEntry(entry apphost.Entry) apphost.Entry {
+	entry.IconAddress = s.iconAddress(entry)
+	return entry
+}
+
+// iconAddress signs a package-relative icon on the application origin. An icon
+// already declared as an absolute same-origin address stays as declared, so no
+// second address is minted for it.
+func (s *Server) iconAddress(entry apphost.Entry) string {
+	if entry.Icon == "" || strings.Contains(entry.Icon, "://") {
+		return ""
+	}
+	if s.assetFiles == nil || entry.Digest == "" || entry.Origin() == "" {
+		return ""
+	}
+	iconPath := strings.TrimPrefix(path.Clean("/"+entry.Icon), "/")
+	if iconPath == "" || iconPath == "." || strings.HasPrefix(iconPath, "../") {
+		return ""
+	}
+	asset := apphost.Asset{
+		Extension: entry.Extension,
+		AppID:     entry.ID,
+		Version:   entry.Version,
+		Digest:    entry.Digest,
+		Path:      iconPath,
+	}
+	address, err := apphost.SignedURL(s.sealKey, entry.Origin(), asset, s.now().Add(s.assetTTL).UTC())
+	if err != nil {
+		return ""
+	}
+	return address
+}
+
 // applications is the launcher and dock source. Both surfaces read one list: an
 // installed application appears on both with the name, icon and window defaults
 // its manifest declares, and one that is absent or invalid appears on neither
@@ -56,8 +93,12 @@ func (s *Server) applications(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	entries := registry.Apps()
+	for index := range entries {
+		entries[index] = s.decorateEntry(entries[index])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items": registry.Apps(),
+		"items": entries,
 		// The refusals stay observable without surfacing an entry: a manifest
 		// that does not satisfy KOSD-C-73 makes its component not ready.
 		"notReady": registry.Refusals(),
@@ -79,7 +120,7 @@ func (s *Server) application(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, http.StatusNotFound, "not_found", "应用未安装或声明无效", "authorize")
 		return
 	}
-	writeJSON(w, http.StatusOK, entry)
+	writeJSON(w, http.StatusOK, s.decorateEntry(entry))
 }
 
 // openWindow registers one window instance and answers the geometry the manifest
@@ -400,7 +441,12 @@ func (s *Server) registryFor(ctx context.Context, token string) (*apphost.Regist
 	if source == nil {
 		source = &apphost.ControlPlaneSource{BaseURL: s.upstream, Token: token, HTTP: s.client}
 	}
-	return apphost.LoadFrom(ctx, source, s.validation)
+	registry, err := apphost.LoadFrom(ctx, source, s.validation)
+	if err != nil {
+		return nil, err
+	}
+	s.recordAssetBindings(registry)
+	return registry, nil
 }
 
 // frameAddress renders the signed frame address of one application. A manifest

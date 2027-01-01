@@ -5,7 +5,7 @@
 // application list already omits an undeclared or invalid `App` (KOSD-C-73).
 
 import { Failure } from "./api.js";
-import { appsOf, findApp, refusalsOf } from "./apps.js";
+import { appsOf, findApp, iconRenewalDelay, ICON_RENEW_RETRY_MS, refusalsOf } from "./apps.js";
 import {
   dockLayoutOf,
   encodeWindowLayout,
@@ -63,6 +63,11 @@ const APPS_PATH = "/api/v1/apps";
 // a window whose application stopped proving it runs, and that time out is
 // visible only in an answer (DASH-C-74).
 const WATCH_MS = 10000;
+
+// LAUNCHER_REFRESH_WAIT_MS bounds how long opening the launcher waits for a fresh
+// application list. A slow answer must not keep the launcher hidden forever; the
+// late answer still updates the surfaces once it arrives.
+const LAUNCHER_REFRESH_WAIT_MS = 1500;
 
 // NARROW_WIDTH is where the browser can no longer show two windows with their
 // titles and main actions side by side (DASH-C-80).
@@ -203,6 +208,8 @@ export function createApp({
   let closeStream = null;
   let isReadingSurfaces = false;
   let watch = null;
+  let iconRenewal = null;
+  let appsRenewal = null;
   // persistedLayout is the layout the account last kept, so a session change
   // that leaves the layout alone writes nothing.
   let persistedLayout = null;
@@ -412,6 +419,7 @@ export function createApp({
       closeStream = null;
     }
     stopWatch();
+    clearIconRenewal();
     if (layer) layer.closeAll();
     stoppedWindows.clear();
     // The next session's layout is the account's, not the one this page read;
@@ -498,9 +506,61 @@ export function createApp({
       } else {
         absorbSurfaceFailure(windowsRead.reason);
       }
+      if (appsRead.status === "fulfilled") scheduleIconRenewal();
     } finally {
       isReadingSurfaces = false;
     }
+  }
+
+  // clearIconRenewal drops the pending signed-icon renewal of the current
+  // session.
+  function clearIconRenewal() {
+    if (!iconRenewal) return;
+    clearTimeout(iconRenewal);
+    iconRenewal = null;
+  }
+
+  // scheduleIconRenewal re-signs the application list before its first signed
+  // icon address expires, so a lazy icon can become visible after the TTL
+  // without an event stream frame.
+  function scheduleIconRenewal(forcedDelay = null) {
+    clearIconRenewal();
+    if (!state.session || typeof setTimeout !== "function") return;
+    const delay = forcedDelay === null ? iconRenewalDelay(state.apps) : forcedDelay;
+    if (delay === null) return;
+    iconRenewal = setTimeout(() => {
+      iconRenewal = null;
+      void renewApps().then(() => render());
+    }, delay);
+    if (iconRenewal && typeof iconRenewal.unref === "function") iconRenewal.unref();
+  }
+
+  // renewApps re-reads the application list so every signed icon address the
+  // surfaces render carries a fresh expiry. One read is shared by an opening
+  // launcher and a scheduled renewal.
+  async function renewApps() {
+    if (!state.session) return false;
+    if (appsRenewal) return appsRenewal;
+    const epoch = sessionEpoch;
+    appsRenewal = (async () => {
+      try {
+        const answer = await api.get(APPS_PATH);
+        if (!state.session || sessionEpoch !== epoch) return false;
+        state.apps = appsOf(answer);
+        state.refusals = refusalsOf(answer);
+        state.surfaceError = null;
+        scheduleIconRenewal();
+        return true;
+      } catch (failure) {
+        if (sessionEpoch !== epoch) return false;
+        absorbSurfaceFailure(failure);
+        if (state.session) scheduleIconRenewal(ICON_RENEW_RETRY_MS);
+        return false;
+      } finally {
+        appsRenewal = null;
+      }
+    })();
+    return appsRenewal;
   }
 
   // adoptWindowLayout takes the front's adapted read: the layout this browser
@@ -1271,20 +1331,51 @@ export function createApp({
 
   // openLauncher opens the start menu; search opens the same list with the
   // search input focused. The control that opened it is remembered, so closing
-  // returns the focus there (DASH-C-78).
-  function openLauncher(trigger, { search = false } = {}) {
+  // returns the focus there (DASH-C-78). The application list is re-read before
+  // the panel becomes visible so a long-lived session never shows a lazy icon
+  // with an expired signed address, but the wait is bounded so a slow read does
+  // not block the launcher.
+  async function openLauncher(trigger, { search = false } = {}) {
+    rememberTrigger(trigger);
+    const epoch = sessionEpoch;
+    const renewal = renewApps();
+    void renewal.then(() => {
+      if (!state.session || sessionEpoch !== epoch || !state.launcherOpen) return;
+      render();
+    });
+    await waitForRenewal(renewal, LAUNCHER_REFRESH_WAIT_MS);
+    if (!state.session || sessionEpoch !== epoch) {
+      render();
+      return;
+    }
     state.launcherOpen = true;
     state.launcherQuery = "";
-    rememberTrigger(trigger);
     render();
     if (!search || typeof root.querySelector !== "function") return;
     const input = root.querySelector("[data-launcher-search]");
     if (input && typeof input.focus === "function") input.focus();
   }
 
+  function waitForRenewal(renewal, ms) {
+    if (typeof setTimeout !== "function") return renewal;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      if (timer && typeof timer.unref === "function") timer.unref();
+      renewal.then(finish, finish);
+    });
+  }
+
   function toggleLauncher(trigger) {
     if (state.launcherOpen) closeLauncher();
-    else openLauncher(trigger);
+    else return openLauncher(trigger);
+    return undefined;
   }
 
   function closeLauncher() {
@@ -3443,11 +3534,9 @@ export function createApp({
       case "retry":
         return retry();
       case "launcher":
-        toggleLauncher(trigger || event.target);
-        return undefined;
+        return toggleLauncher(trigger || event.target);
       case "search":
-        openLauncher(trigger || event.target, { search: true });
-        return undefined;
+        return openLauncher(trigger || event.target, { search: true });
       case "launcher-close":
         closeLauncher();
         return undefined;

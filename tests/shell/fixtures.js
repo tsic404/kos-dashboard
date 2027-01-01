@@ -199,6 +199,8 @@ export const notesApp = {
   name: "笔记",
   version: "1.0.0",
   icon: "assets/icon.svg",
+  iconAddress:
+    "https://notes.apps.example.test/app-assets/notes-ext/notes/1.0.0/sha256:2222222222222222222222222222222222222222222222222222222222222222/assets/icon.svg?kos-exp=4102444800&kos-sig=signature",
   entry: "https://notes.apps.example.test/index.html",
   window: {
     width: 800,

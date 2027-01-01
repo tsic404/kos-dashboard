@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tsic404/kosd/pkg/controlplane"
@@ -67,6 +68,11 @@ type Config struct {
 	// Apps is the installed `App` contribution source. Nil reads the control
 	// plane's application registry as the caller's session.
 	Apps apphost.Source
+	// AppOriginsFile is the install-delivered origin claim registry
+	// (`claims.json`, KOSD-C-130). When set, asset bindings are loaded from this
+	// file on each check without requiring a signed-in session and follow its
+	// current registration.
+	AppOriginsFile string
 	// AppHost is the application session state. Nil builds one over the
 	// registry.
 	AppHost *apphost.Host
@@ -79,6 +85,14 @@ type Config struct {
 	// AssetTTL bounds one signed asset address; defaults to
 	// apphost.DefaultAssetTTL.
 	AssetTTL time.Duration
+	// AssetTLSDir holds the install-delivered tls.crt, tls.key and ca.crt the
+	// internal asset listener terminates TLS with and whose trust the readiness
+	// probe verifies locally (KOSD-C-130). Empty means no trust material is
+	// loaded.
+	AssetTLSDir string
+	// AssetServiceDNS is the full Service DNS name the install-delivered asset
+	// certificate must cover (KOSD-C-130). Required when AssetTLSDir is used.
+	AssetServiceDNS string
 	// SecureCookies marks the session and asset-grant cookies Secure; set behind
 	// TLS.
 	SecureCookies bool
@@ -98,6 +112,7 @@ type Server struct {
 	secure            bool
 	assets            fs.FS
 	apps              apphost.Source
+	appOriginsFile    string
 	host              *apphost.Host
 	windows           *windowSessions
 	assetTTL          time.Duration
@@ -106,6 +121,11 @@ type Server struct {
 
 	assetFiles  apphost.AssetStore
 	consoleHost string
+	assetTLSDir string
+	assetTLS    *assetTLSMaterial
+
+	bindingsMu    sync.Mutex
+	assetBindings map[string]assetBinding
 }
 
 // New builds the browser front.
@@ -136,7 +156,9 @@ func New(config Config) (*Server, error) {
 		poll:              config.PollInterval,
 		secure:            config.SecureCookies,
 		assetFiles:        config.AssetFiles,
+		assetTLSDir:       config.AssetTLSDir,
 		apps:              config.Apps,
+		appOriginsFile:    config.AppOriginsFile,
 		assetTTL:          config.AssetTTL,
 		configuredOrigins: config.FrameOrigins,
 
@@ -162,6 +184,10 @@ func New(config Config) (*Server, error) {
 	}
 	if host := hostOf(config.ConsoleOrigin); host != "" {
 		server.consoleHost = host
+	}
+	server.assetTLS = &assetTLSMaterial{
+		directory:  config.AssetTLSDir,
+		serviceDNS: config.AssetServiceDNS,
 	}
 	server.host = config.AppHost
 	if server.host == nil {
@@ -225,8 +251,27 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE "+windowPath, s.closeWindow)
 	mux.HandleFunc("/api/v1/", s.proxy)
 	mux.HandleFunc("GET /healthz", s.health)
+	// An application origin and the private internal listener serve only
+	// signed assets, never the shell or an internal route (DASH-C-76,
+	// KOSD-C-130).
+	mux.HandleFunc("/app-assets", s.missingAsset)
+	mux.HandleFunc("/app-assets/", s.missingAsset)
+	mux.HandleFunc("/internal", s.missingAsset)
+	mux.HandleFunc("/internal/", s.missingAsset)
 	mux.HandleFunc("/", s.static)
 	return s.headers(mux)
+}
+
+// InternalHandler serves the cluster-internal asset listener KOSD-C-130 places
+// behind Service/kos-dashboard-assets:https. It carries only signed application
+// asset routes and the private readiness probe, so no shell, session, health or
+// control-plane route is reachable from that Service.
+func (s *Server) InternalHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /internal/app-assets/ready", s.assetReady)
+	mux.HandleFunc("GET "+assetPathPrefix+"{extension}/{app}/{version}/{digest}/{path...}", s.appAsset)
+	mux.HandleFunc("/", s.missingAsset)
+	return mux
 }
 
 // headers applies the response headers every browser response carries. The

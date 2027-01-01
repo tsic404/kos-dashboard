@@ -69,6 +69,10 @@ KOS 桌面项目：浏览器桌面与 BFF。它提供桌面、窗口、dock、la
 | `-frame-origin` | 允许窗口内嵌的应用 origin（KOSD-F-18），默认只允许同源；每个已安装窗口应用各给一次 |
 | `-console-origin` | 必填。本进程服务控制台所用的 origin；应用入口与该 origin 相同即声明无效，资产也拒绝在此 origin 分发（KOSD-F-18） |
 | `-app-assets-root` | 必填。已校验应用包的解包目录，布局为 `<extension>/<application>/<version>/<digest>/<asset>`，与服务地址的段序一致；签名资产地址只从这里分发（KOSD-C-73） |
+| `-asset-address` | 内部资产 HTTPS 监听地址，默认空即不启用。只供集群内 `Service/kos-dashboard-assets` 的 `https:8443` 路径访问，承载 `/app-assets` 与私有就绪探针 `GET /internal/app-assets/ready`（KOSD-C-130） |
+| `-asset-tls-dir` | 默认 `/run/kos-dashboard/assets-tls`。安装交付的内部 HTTPS 证书目录，含 `tls.crt`、`tls.key` 与 `ca.crt`；握手使用 `tls.crt`/`tls.key`，就绪探针另要求 `ca.crt` 能验证证书链并覆盖 `-asset-service-dns`（ADM-C-77） |
+| `-asset-service-dns` | 默认 `kos-dashboard-assets.kos-system.svc.cluster.local`。内部资产 Service 的完整 DNS 名；就绪探针按它校验证书 SAN（KOSD-C-130） |
+| `-app-origins-file` | 默认 `/run/kos-dashboard/app-origins/claims.json`。配置面挂载的 `ConfigMap/kosd-app-origins` `claims.json`；每次就绪检查与资产请求从当前登记加载应用 origin 绑定，无需用户登录预热，撤销或 `draining` 立即失效（KOSD-C-130） |
 | `-allow-insecure-app-entries` | 允许 loopback 上的明文 HTTP 应用入口，供本地部署使用（KOSD-C-73） |
 
 `KOS_DASHBOARD_SESSION_KEY` 是会话 Cookie 的封装密钥（32 字节，无填充 base64；资产地址签名和同摘要子资源授权凭据共用它）。未设置时进程生成随机密钥，重启即结束全部会话。

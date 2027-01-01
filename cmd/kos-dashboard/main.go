@@ -29,15 +29,24 @@ func main() {
 	}
 }
 
+const (
+	defaultAssetServiceDNS = "kos-dashboard-assets.kos-system.svc.cluster.local"
+	defaultAppOriginsFile  = "/run/kos-dashboard/app-origins/claims.json"
+)
+
 // options is the process configuration the command line names.
 type options struct {
-	address       string
-	upstream      string
-	secure        bool
-	frameOrigins  []string
-	consoleOrigin string
-	appAssetsRoot string
-	allowInsecure bool
+	address         string
+	upstream        string
+	secure          bool
+	frameOrigins    []string
+	consoleOrigin   string
+	appAssetsRoot   string
+	allowInsecure   bool
+	assetAddress    string
+	assetTLSDir     string
+	assetServiceDNS string
+	appOriginsFile  string
 }
 
 // parseOptions reads the process configuration. -frame-origin repeats, so every
@@ -55,6 +64,14 @@ func parseOptions(args []string) (options, error) {
 		"directory the verified application packages are unpacked under, as <extension>/<application>/<version>/<digest>/<asset> (KOSD-C-73)")
 	flags.BoolVar(&parsed.allowInsecure, "allow-insecure-app-entries", false,
 		"admit plain-HTTP application entries on a loopback host, which is how a local deployment serves an application (KOSD-C-73)")
+	flags.StringVar(&parsed.assetAddress, "asset-address", "",
+		"listen address of the cluster-internal HTTPS asset listener (KOSD-C-130); empty disables it")
+	flags.StringVar(&parsed.assetTLSDir, "asset-tls-dir", "/run/kos-dashboard/assets-tls",
+		"directory holding the install-delivered tls.crt, tls.key and ca.crt for the internal asset listener (KOSD-C-130, ADM-C-77)")
+	flags.StringVar(&parsed.assetServiceDNS, "asset-service-dns", defaultAssetServiceDNS,
+		"full Service DNS name the install-delivered asset certificate must cover (KOSD-C-130)")
+	flags.StringVar(&parsed.appOriginsFile, "app-origins-file", defaultAppOriginsFile,
+		"mounted claims.json of ConfigMap/kosd-app-origins; when set, asset bindings load without a user session and follow the current registration (KOSD-C-130)")
 	flags.Func("frame-origin", "application origin a window may frame (repeatable)", func(origin string) error {
 		if origin == "" {
 			return fmt.Errorf("frame-origin names no origin")
@@ -64,6 +81,19 @@ func parseOptions(args []string) (options, error) {
 	})
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
+	}
+	if parsed.assetAddress == "" {
+		set := map[string]bool{}
+		flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		if !set["asset-tls-dir"] {
+			parsed.assetTLSDir = ""
+		}
+		if !set["asset-service-dns"] {
+			parsed.assetServiceDNS = ""
+		}
+		if !set["app-origins-file"] {
+			parsed.appOriginsFile = ""
+		}
 	}
 	return parsed, nil
 }
@@ -86,6 +116,15 @@ func (o options) validate() error {
 	}
 	if o.appAssetsRoot == "" {
 		return fmt.Errorf("-app-assets-root is required: a window is opened on a signed asset address this process serves (KOSD-C-73)")
+	}
+	if o.assetAddress != "" && o.assetTLSDir == "" {
+		return fmt.Errorf("-asset-tls-dir is required when -asset-address is set: the internal asset Service terminates TLS with the install-delivered certificate (KOSD-C-130)")
+	}
+	if o.assetAddress != "" && o.assetServiceDNS == "" {
+		return fmt.Errorf("-asset-service-dns is required when -asset-address is set: the internal asset certificate must cover the fixed Service DNS name (KOSD-C-130)")
+	}
+	if o.assetAddress != "" && o.appOriginsFile == "" {
+		return fmt.Errorf("-app-origins-file is required when -asset-address is set: asset origin bindings must load without a user session (KOSD-C-130)")
 	}
 	return nil
 }
@@ -112,9 +151,38 @@ func run(args []string) error {
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	if config.assetAddress == "" {
+		slog.Info("kos-dashboard listening", "address", config.address, "upstream", parsed.String(),
+			"consoleOrigin", config.consoleOrigin, "appAssetsRoot", config.appAssetsRoot)
+		return listener.ListenAndServe()
+	}
+	assetListener := newAssetListener(config, server)
+	errs := make(chan error, 2)
+	go func() { errs <- listener.ListenAndServe() }()
+	go func() {
+		errs <- assetListener.ListenAndServeTLS("", "")
+	}()
 	slog.Info("kos-dashboard listening", "address", config.address, "upstream", parsed.String(),
-		"consoleOrigin", config.consoleOrigin, "appAssetsRoot", config.appAssetsRoot)
-	return listener.ListenAndServe()
+		"consoleOrigin", config.consoleOrigin, "appAssetsRoot", config.appAssetsRoot,
+		"assetAddress", config.assetAddress, "assetTLSDir", config.assetTLSDir,
+		"assetServiceDNS", config.assetServiceDNS)
+	err = <-errs
+	_ = listener.Close()
+	_ = assetListener.Close()
+	return err
+}
+
+// newAssetListener builds the cluster-internal HTTPS listener KOSD-C-130 puts
+// behind Service/kos-dashboard-assets. It serves only the signed asset routes
+// and the private readiness probe, and terminates TLS with the install-delivered
+// certificate whose SAN covers kos-dashboard-assets.<namespace>.svc.cluster.local.
+func newAssetListener(config options, server *bff.Server) *http.Server {
+	return &http.Server{
+		Addr:              config.assetAddress,
+		Handler:           server.InternalHandler(),
+		TLSConfig:         server.AssetTLSConfig(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 }
 
 // newServer builds the browser front from one parsed configuration. The asset
@@ -129,6 +197,22 @@ func newServer(config options, key []byte) (*bff.Server, *url.URL, error) {
 	if config.appAssetsRoot != "" {
 		assets = &apphost.DirAssets{Root: config.appAssetsRoot}
 	}
+	assetTLSDir, assetServiceDNS, appOriginsFile := "", "", ""
+	if config.assetAddress != "" {
+		assetTLSDir = config.assetTLSDir
+		assetServiceDNS = config.assetServiceDNS
+		appOriginsFile = config.appOriginsFile
+	} else {
+		if config.assetTLSDir != "/run/kos-dashboard/assets-tls" {
+			assetTLSDir = config.assetTLSDir
+		}
+		if config.assetServiceDNS != defaultAssetServiceDNS {
+			assetServiceDNS = config.assetServiceDNS
+		}
+		if config.appOriginsFile != defaultAppOriginsFile {
+			appOriginsFile = config.appOriginsFile
+		}
+	}
 	server, err := bff.New(bff.Config{
 		Upstream:             parsed,
 		SealKey:              key,
@@ -137,6 +221,9 @@ func newServer(config options, key []byte) (*bff.Server, *url.URL, error) {
 		ConsoleOrigin:        config.consoleOrigin,
 		AllowInsecureEntries: config.allowInsecure,
 		AssetFiles:           assets,
+		AssetTLSDir:          assetTLSDir,
+		AssetServiceDNS:      assetServiceDNS,
+		AppOriginsFile:       appOriginsFile,
 	})
 	if err != nil {
 		return nil, nil, err

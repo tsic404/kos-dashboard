@@ -53,6 +53,11 @@ func assetServer(t *testing.T) *Server {
 		Upstream:      &url.URL{Scheme: "http", Host: "control.example.test"},
 		AssetFiles:    files,
 		ConsoleOrigin: "https://console.example.test",
+		FrameOrigins: []string{
+			"https://files.apps.example.test",
+			"https://notes.apps.example.test",
+		},
+		Apps: apphost.MemorySource(assetContributions()),
 	})
 	if err != nil {
 		t.Fatalf("build: %v", err)
@@ -282,6 +287,8 @@ func TestExpiredAssetGrantIsRefused(t *testing.T) {
 		Upstream:      &url.URL{Scheme: "http", Host: "control.example.test"},
 		AssetFiles:    files,
 		ConsoleOrigin: "https://console.example.test",
+		FrameOrigins:  []string{"https://files.apps.example.test"},
+		Apps:          apphost.MemorySource(assetContributions()),
 		AssetTTL:      time.Minute,
 		Now:           func() time.Time { return clock },
 	})
@@ -351,6 +358,44 @@ func TestAssetRefusesAnotherVersionAndAForgedSignature(t *testing.T) {
 	}
 }
 
+// TestAssetKeepsPreviousVersionAfterUpgrade checks that an application bound to
+// its origin keeps serving the immutable addresses of the version it upgraded
+// from (KOSD-C-73, DASH-C-76).
+func TestAssetKeepsPreviousVersionAfterUpgrade(t *testing.T) {
+	files := apphost.NewMemoryAssets()
+	if err := files.Publish("files-ext", "1.0.0", "sha256:bbbb", map[string][]byte{
+		"index.html": []byte("<html>v1</html>"),
+	}); err != nil {
+		t.Fatalf("publish v1: %v", err)
+	}
+	if err := files.Publish("files-ext", "2.0.0", "sha256:aaaa", map[string][]byte{
+		"index.html": []byte("<html>v2</html>"),
+	}); err != nil {
+		t.Fatalf("publish v2: %v", err)
+	}
+	server, err := New(Config{
+		Upstream:      &url.URL{Scheme: "http", Host: "control.example.test"},
+		AssetFiles:    files,
+		ConsoleOrigin: "https://console.example.test",
+		FrameOrigins:  []string{"https://files.apps.example.test"},
+		Apps:          apphost.MemorySource(assetContributions()),
+	})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	previous := installedEntry(t)
+	previous.Version = "1.0.0"
+	previous.Digest = "sha256:bbbb"
+	address, reason := server.frameAddress(previous)
+	if address == "" {
+		t.Fatalf("previous version address = %q (%s), want a signed address", address, reason)
+	}
+	served := serveAsset(server, requestFor(address, "files.apps.example.test"))
+	if served.Code != http.StatusOK || served.Body.String() != "<html>v1</html>" {
+		t.Fatalf("previous version = %d %q, want the retained v1 document", served.Code, served.Body.String())
+	}
+}
+
 // TestAssetIsNotServedOnTheConsoleOrigin checks the origin separation: even a
 // correctly signed address is not served on the console host (KOSD-F-18).
 func TestAssetIsNotServedOnTheConsoleOrigin(t *testing.T) {
@@ -373,6 +418,8 @@ func TestAssetExpiryIsJudged(t *testing.T) {
 		Upstream:      &url.URL{Scheme: "http", Host: "control.example.test"},
 		AssetFiles:    files,
 		ConsoleOrigin: "https://console.example.test",
+		FrameOrigins:  []string{"https://files.apps.example.test"},
+		Apps:          apphost.MemorySource(assetContributions()),
 		AssetTTL:      time.Minute,
 		Now:           func() time.Time { return clock },
 	})
