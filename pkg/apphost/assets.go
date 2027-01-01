@@ -18,6 +18,9 @@ var (
 	// ErrAssetUnaddressed refuses a request whose address does not name an
 	// installed package version.
 	ErrAssetUnaddressed = errors.New("asset address does not name an installed version")
+	// ErrAssetIndexUnreadable reports an asset root or index the process
+	// cannot read right now (KOSD-C-130).
+	ErrAssetIndexUnreadable = errors.New("asset index is unreadable")
 )
 
 // AssetStore answers the UI assets one installed package ships. The control plane
@@ -28,6 +31,15 @@ type AssetStore interface {
 	// ErrAssetUnknown; a version or digest the store does not hold is
 	// ErrAssetUnaddressed.
 	Read(ctx context.Context, asset Asset) ([]byte, error)
+}
+
+// AssetIndexer is an asset store that can confirm its mounted asset index is
+// readable. KOSD-C-130 makes the BFF confirm that locally for the private
+// readiness route instead of treating a live process as ready.
+type AssetIndexer interface {
+	// CheckIndex reports whether the asset root and the index under it are
+	// readable now.
+	CheckIndex() error
 }
 
 // MemoryAssets is an in-process asset store: a deployment publishes the files a
@@ -90,6 +102,12 @@ func (m *MemoryAssets) Read(_ context.Context, asset Asset) ([]byte, error) {
 	return append([]byte(nil), content...), nil
 }
 
+// CheckIndex reports the in-process store readable: its packages live in
+// memory, so no mounted index can disappear under it.
+func (m *MemoryAssets) CheckIndex() error {
+	return nil
+}
+
 // DirAssets serves UI assets from a deployment directory laid out as
 // root/<extension>/<application>/<version>/<digest>/<asset path>, the same
 // segments Asset.AddressPath names, so the served address and this store always
@@ -100,6 +118,45 @@ func (m *MemoryAssets) Read(_ context.Context, asset Asset) ([]byte, error) {
 type DirAssets struct {
 	// Root is the directory the verified packages were unpacked into; required.
 	Root string
+}
+
+// CheckIndex walks every directory under the asset root. The verified packages
+// unpacked into Root are the current asset index; a missing, replaced or
+// unreadable root or any unreadable extension, application, version or digest
+// directory fails the check so the readiness probe answers 503 (KOSD-C-130).
+func (d *DirAssets) CheckIndex() error {
+	if d == nil || d.Root == "" {
+		return ErrAssetIndexUnreadable
+	}
+	info, err := os.Stat(d.Root)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrAssetIndexUnreadable, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: %s is not a directory", ErrAssetIndexUnreadable, d.Root)
+	}
+	if err := checkReadableIndex(d.Root); err != nil {
+		return fmt.Errorf("%w: %v", ErrAssetIndexUnreadable, err)
+	}
+	return nil
+}
+
+// checkReadableIndex confirms the directory and every directory below it can be
+// listed now, covering the real extension/application/version/digest levels.
+func checkReadableIndex(directory string) error {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if err := checkReadableIndex(joinUnder(directory, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Read returns one asset's bytes from the unpacked package.

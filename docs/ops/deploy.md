@@ -53,6 +53,12 @@ make package \
 
 `-frame-origin` 每个已安装窗口应用各一条，取值是该应用声明里的入口 origin。未列出的应用窗口会被 CSP 拒绝，这是 KOSD-F-18 的预期行为，不是缺陷。`-console-origin` 必须是浏览器访问控制台所用的 origin；应用入口不得与它相同。
 
+## 内部资产 Service 与就绪探针
+
+`deploy/kos-dashboard.yaml` 另建 `Service/kos-dashboard-assets`（唯一端口 `https` 8443，不加入公开 Ingress），并把安装交付的 `Secret/kos-dashboard-assets-tls` 的三个键只读挂到 `/run/kos-dashboard/assets-tls/`，同时把控制面维护的 `ConfigMap/kosd-app-origins` 只读挂到 `/run/kos-dashboard/app-origins/`；进程以 `-asset-address=:8443`、`-asset-tls-dir=/run/kos-dashboard/assets-tls`、`-asset-service-dns=kos-dashboard-assets.kos-system.svc.cluster.local`、`-app-origins-file=/run/kos-dashboard/app-origins/claims.json` 启动（KOSD-C-130、ADM-C-77）。正式安装由 kosadm 创建 Secret 与 Service 并渲染这些启动输入。
+
+内部监听只提供 `/app-assets/...` 与 `GET /internal/app-assets/ready`，其余路径一律 404，不提供壳、`/healthz` 或控制面路由；公开监听对 `/internal/...` 与裸 `/app-assets` 也答 404，不用壳兜底（DASH-C-76）。就绪探针不带用户凭据，每次探测都在本地核对：资产根目录及实际地址下扩展、应用、版本、摘要各层索引可读；验权策略已加载；凭据校验密钥/信任材料已加载，且 `tls.crt`/`tls.key` 与 `ca.crt` 能组成当前有效链、覆盖完整 Service DNS；至少一条从当前 `claims.json`（或会话 registry）加载且状态为 `active` 的应用 origin 绑定已装配，同一 `appID` 可同时持有入口与 `backend.health` 两个 `active` origin，撤销或 `draining` 会移除旧绑定（`-frame-origin` 只有语法合法但未装配应用绑定时不算）；四项全部成立答空体 `204`，否则空体 `503`。`claims.json` 每次探针与资产请求都重新读取，因此 BFF 重启后无需用户登录预热；撤销登记时即使资产目录仍挂载，旧地址也会返回 404，恢复登记后重新可用。TLS 握手只读取 `tls.crt`/`tls.key`，客户端按 CA 与 DNS 校验；探针另行验证 BFF 的 `ca.crt`，其缺失或不可读不影响握手，探针仍能答空体 `503` 并拒绝资产请求，恢复后回到空体 `204`。Secret 轮换后握手与探针看到同一版当前文件。
+
 ## 控制器后端
 
 扩展包声明 `desktop-entry` 控制器、其管理的 `DesktopEntry` 对象类（观察内核 `Application`）、`runtime.image`（KOSD-C-106）与 `DesktopEntry` 的 `runtime.sharedClassDelete` 请求（KOSD-C-107；要求框架 API `1.3` 及以上）。同集群发行安装按声明启动独立工作负载、专用 ServiceAccount 与 Service，在私有 HTTPS 8443 暴露：

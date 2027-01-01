@@ -37,12 +37,34 @@ func (s *Server) appAsset(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, http.StatusNotFound, "not_found", "资产地址不是扩展、应用、版本与摘要的形式", "authorize")
 		return
 	}
+	entry, bound := s.assetBinding(asset.AppID)
+	if !bound {
+		writeFailure(w, http.StatusNotFound, "not_found", "应用未登记或该版本没有这个资产", "authorize")
+		return
+	}
+	if !s.assetRequestOriginBound(r, entry) {
+		// The path identifier alone never grants access: the request authority
+		// must match the loaded binding of this package and application
+		// (DASH-C-76).
+		writeFailure(w, http.StatusForbidden, "permission_denied", "请求 origin 与应用绑定不一致", "authorize")
+		return
+	}
 	expires, isSignedAddress, err := s.assetExpiry(r, asset)
 	if err != nil {
 		// An address whose signature does not verify is not served, and the frame
 		// shows its load error instead of a downgraded asset (KOSD-C-73).
 		writeFailure(w, http.StatusForbidden, "permission_denied", "资产地址签名无效或已过期", "authorize")
 		return
+	}
+	if !assetPackageBound(entry, asset) {
+		writeFailure(w, http.StatusNotFound, "not_found", "该版本没有这个资产", "authorize")
+		return
+	}
+	if s.assetTLSDir != "" {
+		if err := s.checkAssetTrustMaterial(); err != nil {
+			writeFailure(w, http.StatusServiceUnavailable, "service_unavailable", "资产信任材料未就绪", "authorize")
+			return
+		}
 	}
 	content, err := s.assetFiles.Read(r.Context(), asset)
 	switch {
@@ -66,6 +88,13 @@ func (s *Server) appAsset(w http.ResponseWriter, r *http.Request) {
 	header.Set("Cache-Control", "public, max-age=31536000, immutable")
 	header.Set("Content-Type", contentTypeOf(asset.Path))
 	_, _ = w.Write(content)
+}
+
+// missingAsset answers paths the asset origins do not serve. Neither an
+// application origin nor the private internal listener falls back to the shell
+// (DASH-C-76, KOSD-C-130).
+func (s *Server) missingAsset(w http.ResponseWriter, _ *http.Request) {
+	writeFailure(w, http.StatusNotFound, "not_found", "该路径不提供应用资产", "authorize")
 }
 
 // assetExpiry judges the credential one asset request carries. A request that
@@ -154,11 +183,9 @@ func (s *Server) isConsoleOrigin(r *http.Request) bool {
 	if s.consoleHost == "" {
 		return false
 	}
-	host := r.Host
-	if forwarded := r.Header.Get("X-Forwarded-Host"); forwarded != "" {
-		host = forwarded
-	}
-	return strings.EqualFold(host, s.consoleHost)
+	// The public origin is the authority the request names, never a forwarding
+	// header a client supplied (DASH-C-76).
+	return strings.EqualFold(r.Host, s.consoleHost)
 }
 
 // frameAncestor names the origin allowed to frame an application document. Only

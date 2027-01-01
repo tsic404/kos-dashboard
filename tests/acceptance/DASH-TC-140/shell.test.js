@@ -120,7 +120,10 @@ test("安装声明后 launcher 与 dock 都出现入口，名称与图标等于�
   assert.match(root.innerHTML, /data-dock-app="notes" data-pinned="false"/);
   assert.match(root.innerHTML, /title="文件"/);
   assert.match(root.innerHTML, /src="https:\/\/files\.apps\.example\.test\/assets\/icon\.svg"/);
-  assert.match(root.innerHTML, /src="https:\/\/notes\.apps\.example\.test\/assets\/icon\.svg"/);
+  assert.match(
+    root.innerHTML,
+    /src="https:\/\/notes\.apps\.example\.test\/app-assets\/notes-ext\/notes\/1\.0\.0\/sha256:2222222222222222222222222222222222222222222222222222222222222222\/assets\/icon\.svg/,
+  );
 
   // The launcher lists the same applications with the same names and icons.
   await app.handleClick(click({ "data-action": "launcher" }));

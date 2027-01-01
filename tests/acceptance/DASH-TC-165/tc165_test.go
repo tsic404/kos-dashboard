@@ -151,7 +151,7 @@ func TestTC165ConnectSrcIsSelfConsoleAndTheDeclaredBackend(t *testing.T) {
 		if frame == "" {
 			t.Fatalf("open answer of %s carries no signed frame: %v", application, opened.Body)
 		}
-		served := fetch(t, browser.Server.URL, frame, originOf(application))
+		served := fetch(t, browser.Server.URL, frame, strings.TrimPrefix(originOf(application), "https://"))
 		if served.status != http.StatusOK || served.body != "<html>"+application+"</html>" {
 			t.Fatalf("%s document = %d %q, want the packaged document", application, served.status, served.body)
 		}

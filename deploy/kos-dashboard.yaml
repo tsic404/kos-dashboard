@@ -13,6 +13,11 @@
 #   - -console-origin 必须是浏览器访问控制台所用的 origin；应用入口不得与它相同。
 #   - -frame-origin 每个已安装窗口应用各一条，取值是该应用声明里的入口 origin。
 #     未列出的应用窗口会被 CSP 拒绝，这是 KOSD-F-18 的预期行为，不是缺陷。
+#
+# 内部资产 Service/kos-dashboard-assets 只对集群内提供 https:8443，不加入任何公开 Ingress
+# （KOSD-C-130）；TLS 证书与 CA 来自安装交付的 Secret/kos-dashboard-assets-tls，由 kosadm 按
+# ADM-C-77 创建；BFF 从挂载的 ConfigMap/kosd-app-origins claims.json 读取当前应用 origin
+# 绑定，无需用户登录预热（KOSD-C-130）。正式安装由 kosadm 渲染这些对象，本文件里的同名对象供手工部署使用。
 ---
 apiVersion: v1
 kind: Service
@@ -26,6 +31,21 @@ spec:
   - name: http
     port: 8080
     targetPort: 8080
+  selector:
+    app: kos-dashboard
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: kos-dashboard
+  name: kos-dashboard-assets
+  namespace: kos-system
+spec:
+  ports:
+  - name: https
+    port: 8443
+    targetPort: 8443
   selector:
     app: kos-dashboard
 ---
@@ -54,13 +74,25 @@ spec:
         - -upstream=http://kos-control-plane.kos-system.svc:8080
         - -console-origin=http://kos-dashboard.kos-system.svc:8080
         - -app-assets-root=/var/lib/kosd/app-assets
+        - -asset-address=:8443
+        - -asset-tls-dir=/run/kos-dashboard/assets-tls
+        - -asset-service-dns=kos-dashboard-assets.kos-system.svc.cluster.local
+        - -app-origins-file=/run/kos-dashboard/app-origins/claims.json
         image: ghcr.io/tsic404/kos-dashboard:v0.1.0
         name: kos-dashboard
         ports:
         - containerPort: 8080
+        - containerPort: 8443
+          name: https
         volumeMounts:
         - mountPath: /var/lib/kosd/app-assets
           name: app-assets
+          readOnly: true
+        - mountPath: /run/kos-dashboard/assets-tls
+          name: assets-tls
+          readOnly: true
+        - mountPath: /run/kos-dashboard/app-origins
+          name: app-origins
           readOnly: true
       securityContext:
         fsGroup: 65532
@@ -71,3 +103,20 @@ spec:
           path: /var/lib/kosd/app-assets
           type: DirectoryOrCreate
         name: app-assets
+      # 安装交付的内部 HTTPS 证书（KOSD-C-130、ADM-C-77）；私钥只挂给 BFF。
+      - name: assets-tls
+        secret:
+          secretName: kos-dashboard-assets-tls
+          items:
+          - key: tls.crt
+            path: tls.crt
+          - key: tls.key
+            path: tls.key
+          - key: ca.crt
+            path: ca.crt
+      # 控制面维护的应用 origin 权威登记（KOSD-C-130）；BFF 读取挂载的 claims.json 作为
+      # 资产绑定，不依赖用户登录预热，撤销或 draining 会立即失去授权。
+      - name: app-origins
+        configMap:
+          name: kosd-app-origins
+          optional: true

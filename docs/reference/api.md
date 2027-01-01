@@ -23,7 +23,7 @@
 | `GET /api/v1/desktop/shortcuts?namespace=&application=` | 当前会话账号在该程序实例上的本人桌面条目：`items` 每项含条目标识 `id`、稳定实例引用 `instanceRef` 与显示名 `displayName`；两个参数都必填，账号取自会话、不接受代查。无本人条目答 `"items": []`（非 `null`）；实例不可见或不存在时不披露条目，同样答空集合；只有条目来源不可读时才保留控制面拒绝（DASH-C-84、DASH-AC-83） |
 | `GET /api/v1/stream` | 事件 SSE；读取失败时保留上次观测并标陈旧（KOSD-C-13、KOSD-C-64） |
 | `GET /api/v1/apps` | launcher 与 dock 共用的应用清单；只列已安装、清单有效的 `App`，同时给出被拒项与原因（DASH-C-30、KOSD-C-73） |
-| `GET /api/v1/apps/{id}` | 单个应用 |
+| `GET /api/v1/apps/{id}` | 单个应用；清单图标是包内相对路径（如 `assets/icon.svg`）时，条目附带 `iconAddress`：该应用 origin 上的短期签名 `/app-assets/...` 地址，壳层只从该地址加载图标（KOSD-C-73） |
 | `POST /api/v1/apps/{id}/windows` | 打开窗口：返回清单默认尺寸、实例模式、沙箱与签名资产地址；`single` 在每个浏览器会话内只一处，`window.hasToken` 标注该实例是否已交付令牌，供刷新后先关旧实例再开新实例（DASH-C-30、DASH-C-74、KOSD-C-73、KOSD-C-75） |
 | `GET /api/v1/windows` | 本账号的窗口实例与状态；应用卸载后已打开窗口为 `error`（DASH-C-30） |
 | `POST /api/v1/windows/{window}/handshake` | 控制台侧 `ready` 握手：校验 origin、nonce 与消息结构后交付一次 `init`（KOSD-C-75） |
@@ -51,6 +51,7 @@
 | `/api/v1/*`（`Authorization: Bearer`） | 窗口应用令牌的读取代理：不要求会话 Cookie、不替换令牌，来源按应用入口 origin 精确许可（DASH-C-75、KOSD-C-87） |
 | `GET /healthz` | 自身健康，带观测时间 |
 | `/` | 浏览器入口与静态资产 |
+| `GET /internal/app-assets/ready` | 私有就绪探针，只在内部 HTTPS 资产监听（`-asset-address`）提供，公开入口与公开 Service 均 404。本地确认资产根目录存在且当前资产索引可读、验权策略已加载、凭据校验密钥与信任材料已加载、应用 origin 绑定已加载时答空体 `204`；任一项不满足答空体 `503`，不读取用户凭据也不授予资产权限（KOSD-C-130） |
 
 ## 桌面条目的写入
 

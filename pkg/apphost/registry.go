@@ -79,6 +79,10 @@ type Entry struct {
 	Digest string `json:"digest,omitempty"`
 	// Surfaces are the desktop places the application appears on (DASH-C-30).
 	Surfaces []string `json:"surfaces"`
+	// IconAddress is the signed /app-assets address a package-relative icon is
+	// loaded from (KOSD-C-73). The BFF fills it; an icon declared as an absolute
+	// address on the application origin leaves it empty.
+	IconAddress string `json:"iconAddress,omitempty"`
 }
 
 // Refusal is a contribution that produced no entry, with the reason. It keeps
