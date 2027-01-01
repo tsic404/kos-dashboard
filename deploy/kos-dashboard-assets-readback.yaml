@@ -1,0 +1,42 @@
+# 资产 TLS 读回工作负载。kosadm 在安装命名空间 D 里创建专用 ServiceAccount
+# kos-dashboard-assets-readback 及其最小 Role/RoleBinding；本清单让进程以该身份运行，
+# 证明所有就绪 BFF Pod 都挂载了当前 Secret 后条件写入
+# ConfigMap/kos-dashboard-assets-tls-readback。BFF 本身仍不持有集群凭据。
+# 安装命名空间不是 kos-system 时，同步修改本清单的 namespace。
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: kos-dashboard-assets-readback
+  name: kos-dashboard-assets-readback
+  namespace: kos-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kos-dashboard-assets-readback
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: kos-dashboard-assets-readback
+    spec:
+      containers:
+      - args:
+        - -interval=2s
+        command:
+        - /usr/local/bin/kos-dashboard-assets-readback
+        image: ghcr.io/tsic404/kos-dashboard:v0.1.0
+        name: kos-dashboard-assets-readback
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+      securityContext:
+        fsGroup: 65532
+      serviceAccountName: kos-dashboard-assets-readback

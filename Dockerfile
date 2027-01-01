@@ -8,6 +8,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN go build -trimpath -ldflags="-s -w" -o /out/kos-dashboard ./cmd/kos-dashboard
+RUN go build -trimpath -ldflags="-s -w" -o /out/kos-dashboard-assets-readback ./cmd/kos-dashboard-assets-readback
 
 FROM alpine:3.22
 
@@ -17,6 +18,7 @@ RUN adduser -D -u 65532 -h /var/lib/kosd kos \
     && mkdir -p /var/lib/kosd/app-assets \
     && chown -R 65532:65532 /var/lib/kosd
 COPY --from=build /out/kos-dashboard /usr/local/bin/kos-dashboard
+COPY --from=build /out/kos-dashboard-assets-readback /usr/local/bin/kos-dashboard-assets-readback
 
 USER 65532:65532
 EXPOSE 8080

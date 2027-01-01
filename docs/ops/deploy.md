@@ -53,6 +53,14 @@ make package \
 
 `-frame-origin` 每个已安装窗口应用各一条，取值是该应用声明里的入口 origin。未列出的应用窗口会被 CSP 拒绝，这是 KOSD-F-18 的预期行为，不是缺陷。`-console-origin` 必须是浏览器访问控制台所用的 origin；应用入口不得与它相同。
 
+## 资产 TLS 读回
+
+安装命名空间（安装计划记录的 `D`）里的资产 TLS 读回由独立进程完成，不占用 BFF 身份。kosadm 在 `D` 创建专用 ServiceAccount `kos-dashboard-assets-readback` 及其最小 Role/RoleBinding（只读固定 Secret、Service、EndpointSlice 与 Pod，并按名创建/更新读回 ConfigMap）；BFF 本身仍不持有集群凭据。
+
+安装时应用 `deploy/kos-dashboard-assets-readback.yaml`（安装命名空间不是 `kos-system` 时同步修改清单的 `namespace`），让进程以该 ServiceAccount 运行。它只读取本命名空间的 `Secret/kos-dashboard-assets-tls`、`Service/kos-dashboard-assets` 及其 EndpointSlice，按 targetRef 核对每个 ready BFF Pod 的 UID、容器名、只读挂载路径与 `tls.crt`/`tls.key`/`ca.crt` 文件集合；全部匹配才写入 `ConfigMap/kos-dashboard-assets-tls-readback` 的 `readback.json`。没有 ready Pod 或任一 Pod 不匹配时不写成功读回；证书或 CA 轮换、Secret 更新后重新核对并更新读回。
+
+进程默认从 ServiceAccount 命名空间文件读取命名空间，`-interval` 默认 `2s`，本地运行可加 `-kubeconfig` 与 `-namespace`。镜像与 BFF 共用 `ghcr.io/tsic404/kos-dashboard`，入口是镜像内的 `/usr/local/bin/kos-dashboard-assets-readback`。
+
 ## 控制器后端
 
 扩展包声明 `desktop-entry` 控制器、其管理的 `DesktopEntry` 对象类（观察内核 `Application`）、`runtime.image`（KOSD-C-106）与 `DesktopEntry` 的 `runtime.sharedClassDelete` 请求（KOSD-C-107；要求框架 API `1.3` 及以上）。同集群发行安装按声明启动独立工作负载、专用 ServiceAccount 与 Service，在私有 HTTPS 8443 暴露：
