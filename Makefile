@@ -104,6 +104,7 @@ coverage:
 
 acceptance: envtest-assets js-acceptance
 	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test ./tests/... -count=1 -v
+	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test -tags envtest ./pkg/assetsreadback/... -count=1 -v
 
 # acceptance-window-layout runs the four window-layout cases on their own; QA
 # executes this one and reads its exit status, no arguments and no setup.
